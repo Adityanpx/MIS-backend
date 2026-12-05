@@ -7,6 +7,7 @@ import { asyncHandler, ok } from '../../lib/http';
 import { parseQuery } from '../../lib/validate';
 import { accountState } from '../../middleware/account-state';
 import { plantAccess } from '../../middleware/plant-access';
+import { STANDARD_KINDS } from '../../shared/enums';
 import { isoDate } from '../../shared/schemas/common';
 import { buildAlerts, buildSummary } from '../insights/insights';
 import { buildDashboard } from '../engine/core/dashboard';
@@ -61,6 +62,8 @@ viewsRouter.get('/dashboard', ...gate, asyncHandler(async (req, res) => {
 }));
 
 const rangeQ = z.object({ from: isoDate.optional(), to: isoDate.optional() }).passthrough();
+/** v1.1: which standard a report is judged against; omitted means the plant's primary standard. */
+const standardQ = z.enum(STANDARD_KINDS).optional();
 const codes = z.string().regex(/^[A-Z0-9_,]+$/).transform((s) => s.split(',').filter(Boolean));
 viewsRouter.get('/reports/monthly', ...gate, asyncHandler(async (req, res) => {
   const q = parseQuery(req, z.object({ month: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/), params: codes }).passthrough());
@@ -71,8 +74,8 @@ viewsRouter.get('/reports/custom', ...gate, asyncHandler(async (req, res) => {
   await send(res, req, rpt.custom(await getBundle(clientCtx(req).tenantId, P(req).id), q.from, q.to, q.params));
 }));
 viewsRouter.get('/reports/trend', ...gate, asyncHandler(async (req, res) => {
-  const q = parseQuery(req, rangeQ.extend({ param: z.string().regex(/^[A-Z0-9_]+$/) }));
-  await send(res, req, rpt.trend(await getBundle(clientCtx(req).tenantId, P(req).id), q.param, q.from, q.to));
+  const q = parseQuery(req, rangeQ.extend({ param: z.string().regex(/^[A-Z0-9_]+$/), standard: standardQ }));
+  await send(res, req, rpt.trend(await getBundle(clientCtx(req).tenantId, P(req).id), q.param, q.from, q.to, q.standard));
 }));
 viewsRouter.get('/reports/stock-ledger', ...gate, asyncHandler(async (req, res) => {
   const q = parseQuery(req, rangeQ.extend({ item: z.string().regex(/^[A-Z0-9_]+$/) }));
@@ -83,13 +86,14 @@ viewsRouter.get('/reports/cash-book', ...gate, asyncHandler(async (req, res) => 
   await send(res, req, rpt.cashBook(await getBundle(clientCtx(req).tenantId, P(req).id), q.from, q.to));
 }));
 viewsRouter.get('/reports/lab-compliance', ...gate, asyncHandler(async (req, res) => {
-  const q = parseQuery(req, rangeQ.extend({ side: z.enum(['outlet', 'inlet', 'both']).default('outlet') }));
-  await send(res, req, rpt.labCompliance(await getBundle(clientCtx(req).tenantId, P(req).id), q.from, q.to, q.side));
+  const q = parseQuery(req, rangeQ.extend({ side: z.enum(['outlet', 'inlet', 'both']).default('outlet'), standard: standardQ }));
+  await send(res, req, rpt.labCompliance(await getBundle(clientCtx(req).tenantId, P(req).id), q.from, q.to, q.side, q.standard));
 }));
 viewsRouter.get('/reports/submissions', ...gate, asyncHandler(async (req, res) => {
   const plant = P(req);
-  const q = parseQuery(req, rangeQ);
-  await send(res, req, await rpt.submissions(clientCtx(req), plant, q.from ?? plant.misStart, q.to ?? todayIST()));
+  const q = parseQuery(req, rangeQ.extend({ status: z.enum(rpt.SUBMISSION_STATUS_FILTERS).default('all') }));
+  await send(res, req,
+    await rpt.submissions(clientCtx(req), plant, q.from ?? plant.misStart, q.to ?? todayIST(), q.status));
 }));
 // v1.1 (RPT-13..15)
 viewsRouter.get('/reports/breakdowns', ...gate, asyncHandler(async (req, res) => {

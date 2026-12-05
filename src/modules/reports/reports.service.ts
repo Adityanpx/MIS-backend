@@ -10,7 +10,28 @@ import { dailyStd, eventOn } from '../engine/core/stats';
 import type { Bundle } from '../engine/core/mis';
 import { computeMetrics, downtimeHoursInPeriod, openAsOf } from '../engine/core/maintenance';
 import type { ParamDef } from '../engine/core/types';
+import type { StandardKind } from '../../shared/enums';
 import { NUM0, NUM2, type ReportTable } from './table';
+
+/** Named in a report's subtitle so an exported file says which standard it was judged against. */
+const STANDARD_SUBTITLE: Record<StandardKind, string> = {
+  bidding: 'bidding standard',
+  actual: 'actual standard',
+};
+
+/**
+ * RPT-12 status filter. A corrected day is stored as "corrected v3", so each test matches on the
+ * leading word rather than the whole cell.
+ */
+export const SUBMISSION_STATUS_FILTERS = ['all', 'submitted', 'draft', 'returned', 'missing'] as const;
+export type SubmissionStatusFilter = (typeof SUBMISSION_STATUS_FILTERS)[number];
+const head = (s: string) => s.split(' ')[0] ?? s;
+const SUBMISSION_FILTERS: Record<Exclude<SubmissionStatusFilter, 'all'>, (s: string) => boolean> = {
+  submitted: (s) => ['submitted', 'corrected', 'checked', 'verified'].includes(head(s)),
+  draft: (s) => head(s) === 'draft',
+  returned: (s) => head(s) === 'returned',
+  missing: (s) => head(s) === 'missing',
+};
 
 function range(b: Bundle, from?: string, to?: string) {
   const s = b.settings.plant;
@@ -113,17 +134,18 @@ export function custom(b: Bundle, from?: string, to?: string, codes?: string[]):
   };
 }
 
-/** RPT-07: daily values with the standard / band and event days marked. */
-export function trend(b: Bundle, code: string, from?: string, to?: string): ReportTable {
+/** RPT-07: daily values with the standard / band and event days marked, in the chosen standard (v1.1). */
+export function trend(b: Bundle, code: string, from?: string, to?: string, standard?: StandardKind): ReportTable {
   const p = param(b, code);
   const r = range(b, from, to);
+  const kind = standard ?? b.settings.primaryStandard;
   const rows = [...eachDay(r)].map((d) => {
     const v = dayValue(b.data, b.derived, p.code, d);
-    const st = standardAt(p, d, b.settings.primaryStandard);
-    return { date: d, value: v, std: dailyStd(b.settings, p, d, b.settings.primaryStandard), min: st?.min ?? null, max: st?.max ?? null,
-      event: v !== null && eventOn(b.settings, p, d, v, b.settings.primaryStandard) ? 'YES' : '' };
+    const st = standardAt(p, d, kind);
+    return { date: d, value: v, std: dailyStd(b.settings, p, d, kind), min: st?.min ?? null, max: st?.max ?? null,
+      event: v !== null && eventOn(b.settings, p, d, v, kind) ? 'YES' : '' };
   });
-  return { title: `Trend: ${p.name}`, subtitle: `${r.from} to ${r.to}`,
+  return { title: `Trend: ${p.name}`, subtitle: `${r.from} to ${r.to} · ${STANDARD_SUBTITLE[kind]}`,
     columns: [{ key: 'date', header: 'Date' }, { key: 'value', header: `${p.name} (${p.unit})`, numFmt: NUM2 },
       { key: 'std', header: 'Standard', numFmt: NUM2 }, { key: 'min', header: 'Min' }, { key: 'max', header: 'Max' }, { key: 'event', header: 'Event' }],
     rows };
@@ -176,9 +198,12 @@ export function cashBook(b: Bundle, from?: string, to?: string): ReportTable {
     rows, footer: [{ date: 'Total', received: tr, expense: te }] };
 }
 
-/** RPT-11: every lab exceedance in the range. */
-export function labCompliance(b: Bundle, from?: string, to?: string, side: 'outlet' | 'inlet' | 'both' = 'outlet'): ReportTable {
+/** RPT-11: every lab exceedance in the range, judged against the chosen standard (v1.1). */
+export function labCompliance(
+  b: Bundle, from?: string, to?: string, side: 'outlet' | 'inlet' | 'both' = 'outlet', standard?: StandardKind,
+): ReportTable {
   const r = range(b, from, to);
+  const kind = standard ?? b.settings.primaryStandard;
   const groups = side === 'both' ? ['lab_inlet', 'lab_outlet'] : [`lab_${side}`];
   const ps = b.settings.params.filter((p) => groups.includes(p.group));
   const rows: Array<Record<string, string | number | null>> = [];
@@ -186,21 +211,23 @@ export function labCompliance(b: Bundle, from?: string, to?: string, side: 'outl
   for (const d of eachDay(r)) {
     for (const p of ps) {
       const v = b.data.days.has(d) ? dayValue(b.data, b.derived, p.code, d) : null;
-      if (v === null || !eventOn(b.settings, p, d, v, b.settings.primaryStandard)) continue;
-      const st = standardAt(p, d, b.settings.primaryStandard);
+      if (v === null || !eventOn(b.settings, p, d, v, kind)) continue;
+      const st = standardAt(p, d, kind);
       rows.push({ date: d, parameter: p.name, value: v, limit: `${st?.min ?? ''}${st?.min != null && st?.max != null ? ' – ' : ''}${st?.max != null ? `≤ ${st.max}` : ''}`,
         remarks: (b.data.days.get(d)?.values.REMARKS as string | null) ?? '' });
       summary[p.name] = (summary[p.name] ?? 0) + 1;
     }
   }
-  return { title: 'Lab compliance', subtitle: `${r.from} to ${r.to}`,
+  return { title: 'Lab compliance', subtitle: `${r.from} to ${r.to} · ${STANDARD_SUBTITLE[kind]}`,
     columns: [{ key: 'date', header: 'Date' }, { key: 'parameter', header: 'Parameter' }, { key: 'value', header: 'Value', numFmt: NUM2 },
       { key: 'limit', header: 'Limit' }, { key: 'remarks', header: 'Remarks', width: 40 }],
     rows, meta: { summary } };
 }
 
 /** RPT-12: submission status per date (from the logsheets table, includes drafts and missing days). */
-export async function submissions(ctx: ClientCtx, plant: PlantCtx, from: string, to: string): Promise<ReportTable> {
+export async function submissions(
+  ctx: ClientCtx, plant: PlantCtx, from: string, to: string, status?: SubmissionStatusFilter,
+): Promise<ReportTable> {
   const f = maxDate(from, plant.misStart);
   const t = minDate(to, plant.omEnd);
   const rows = await withTenant({ tenantId: ctx.tenantId, actorId: ctx.userId }, (tx) =>
@@ -215,10 +242,18 @@ export async function submissions(ctx: ClientCtx, plant: PlantCtx, from: string,
     out.push({ date: d, status: r ? (r.status === 'corrected' ? `corrected v${r.version}` : r.status) : 'missing',
       submittedBy: r?.submitted_name ?? '', submittedAt: r?.submitted_at ?? '', source: r?.source ?? '' });
   }
-  return { title: 'Logsheet submission status', subtitle: `${f} to ${t}`,
+  // The filter narrows the rows only. The counts stay over the whole period, so the figures above the
+  // table keep describing the range rather than the current filter ("missing" days have no row at all).
+  const shown = status && status !== 'all' ? out.filter((r) => SUBMISSION_FILTERS[status](r.status)) : out;
+  const counts = { total: out.length } as Record<string, number>;
+  for (const k of Object.keys(SUBMISSION_FILTERS) as Array<keyof typeof SUBMISSION_FILTERS>) {
+    counts[k] = out.filter((r) => SUBMISSION_FILTERS[k](r.status)).length;
+  }
+  return { title: 'Logsheet submission status',
+    subtitle: `${f} to ${t}${status && status !== 'all' ? ` · ${status} only` : ''}`,
     columns: [{ key: 'date', header: 'Date' }, { key: 'status', header: 'Status' }, { key: 'submittedBy', header: 'Submitted by' },
       { key: 'submittedAt', header: 'Submitted at', width: 24 }, { key: 'source', header: 'Source' }],
-    rows: out, meta: { missing: out.filter((r) => r.status === 'missing').length } };
+    rows: shown, meta: counts };
 }
 
 /** v1.1 RPT-13: every breakdown that started in the range, newest first. */
