@@ -46,12 +46,16 @@ function param(b: Bundle, code: string): ParamDef {
   return p;
 }
 
-/** RPT-01…03: 1–4 SUM parameters, daily value + running total; footer over days with data only (fix D16). */
-export function monthly(b: Bundle, month: string, codes: string[]): ReportTable {
+/**
+ * RPT-01…03: 1–4 SUM parameters, daily value + running total; footer over days with data only (fix D16).
+ * Takes any date range so the report can follow the shared period selector; a whole calendar month is
+ * just the common case, and the title still names the month when the range is exactly one.
+ */
+export function monthly(b: Bundle, from: string | undefined, to: string | undefined, codes: string[]): ReportTable {
   if (codes.length < 1 || codes.length > 4) throw badRequest('INVALID_PARAMS', 'Choose 1 to 4 parameters.');
   const ps = codes.map((c) => param(b, c));
   if (ps.some((p) => p.aggregation !== 'sum')) throw unprocessable('INVALID_PARAMS', 'Monthly report supports SUM-type parameters only.');
-  const r = range(b, `${month}-01`, monthEnd(`${month}-01`));
+  const r = range(b, from, to);
   const cum = new Map(ps.map((p) => [p.code, 0]));
   const stats = new Map(ps.map((p) => [p.code, [] as number[]]));
   const rows = [...eachDay(r)].map((d) => {
@@ -76,8 +80,10 @@ export function monthly(b: Bundle, month: string, codes: string[]): ReportTable 
     { date: 'Minimum', ...agg((x) => (x.length ? Math.min(...x) : null)) },
     { date: 'Days with data', ...agg((x) => x.length) },
   ];
+  const wholeMonth = r.from === `${r.from.slice(0, 7)}-01` && r.to === monthEnd(r.from);
   return {
-    title: `Monthly report ${month}`, subtitle: b.settings.plant.name,
+    title: wholeMonth ? `Monthly report ${r.from.slice(0, 7)}` : `Daily values ${r.from} to ${r.to}`,
+    subtitle: b.settings.plant.name,
     columns: [{ key: 'date', header: 'Date' }, ...ps.flatMap((p) => [
       { key: p.code, header: `${p.shortName ?? p.name} (${p.unit})`, numFmt: NUM2 },
       { key: `${p.code}_cum`, header: `${p.shortName ?? p.name} cumulative`, numFmt: NUM2 },
@@ -88,7 +94,9 @@ export function monthly(b: Bundle, month: string, codes: string[]): ReportTable 
 
 const DEFAULT_CUSTOM = ['INFLOW', 'EB_KWH', 'BGE_HRS', 'BGE_KWH', 'DG_HRS', 'DG_KWH', 'OUT_PH', 'OUT_BOD', 'OUT_COD', 'OUT_TSS', 'OUT_FC'];
 /** RPT-04…06: totals (SUM), averages (AVG), stock movement, revenue STD vs ACT, data days. */
-export function custom(b: Bundle, from?: string, to?: string, codes?: string[]): ReportTable {
+export function custom(
+  b: Bundle, from?: string, to?: string, codes?: string[], standard?: StandardKind,
+): ReportTable {
   const r = range(b, from, to);
   const ps = (codes?.length ? codes : DEFAULT_CUSTOM).map((c) => b.settings.params.find((p) => p.code === c)).filter((p): p is ParamDef => !!p);
   const rows: Array<Record<string, string | number | null>> = [];
@@ -113,16 +121,18 @@ export function custom(b: Bundle, from?: string, to?: string, codes?: string[]):
     rows.push({ item: `${i.name} – opening / received / consumed / closing`, unit: i.unit, kind: 'Stock',
       value: b.derived.get(r.to)?.stock[i.code] ?? null, opening, received, consumed });
   }
+  // Revenue STD follows the chosen standard: the bidding commitment or the operational target.
+  const kind = standard ?? b.settings.primaryStandard;
   let revStd = 0;
   let revAct = 0;
   let dataDays = 0;
   for (const d of eachDay(r)) {
     const dd = b.derived.get(d);
-    revStd += dd?.revStd ?? 0;
+    revStd += (kind === 'bidding' ? dd?.revStd : dd?.revStdActual) ?? 0;
     revAct += dd?.revAct ?? 0;
     if (b.data.days.has(d)) dataDays++;
   }
-  rows.push({ item: 'Revenue STD (₹ million)', unit: '₹ M', kind: 'Total', value: revStd / 1e6 });
+  rows.push({ item: `Revenue STD (₹ million) · ${STANDARD_SUBTITLE[kind]}`, unit: '₹ M', kind: 'Total', value: revStd / 1e6 });
   rows.push({ item: 'Revenue ACT (₹ million)', unit: '₹ M', kind: 'Total', value: revAct / 1e6 });
   return {
     title: `Custom report ${r.from} to ${r.to}`, subtitle: b.settings.plant.name,

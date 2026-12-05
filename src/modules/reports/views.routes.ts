@@ -1,7 +1,7 @@
 import { Router, type Request, type Response } from 'express';
 import { z } from 'zod';
 import { clientCtx } from '../../lib/context';
-import { addDays, todayIST } from '../../lib/dates';
+import { addDays, monthEnd, todayIST } from '../../lib/dates';
 import { badRequest, notFound } from '../../lib/errors';
 import { asyncHandler, ok } from '../../lib/http';
 import { parseQuery } from '../../lib/validate';
@@ -65,13 +65,17 @@ const rangeQ = z.object({ from: isoDate.optional(), to: isoDate.optional() }).pa
 /** v1.1: which standard a report is judged against; omitted means the plant's primary standard. */
 const standardQ = z.enum(STANDARD_KINDS).optional();
 const codes = z.string().regex(/^[A-Z0-9_,]+$/).transform((s) => s.split(',').filter(Boolean));
+// `month` stays accepted (an older client, or a bookmarked link) and simply expands to that month's range.
+const monthQ = z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/);
 viewsRouter.get('/reports/monthly', ...gate, asyncHandler(async (req, res) => {
-  const q = parseQuery(req, z.object({ month: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/), params: codes }).passthrough());
-  await send(res, req, rpt.monthly(await getBundle(clientCtx(req).tenantId, P(req).id), q.month, q.params));
+  const q = parseQuery(req, rangeQ.extend({ month: monthQ.optional(), params: codes }));
+  const from = q.month ? `${q.month}-01` : q.from;
+  const to = q.month ? monthEnd(`${q.month}-01`) : q.to;
+  await send(res, req, rpt.monthly(await getBundle(clientCtx(req).tenantId, P(req).id), from, to, q.params));
 }));
 viewsRouter.get('/reports/custom', ...gate, asyncHandler(async (req, res) => {
-  const q = parseQuery(req, rangeQ.extend({ params: codes.optional() }));
-  await send(res, req, rpt.custom(await getBundle(clientCtx(req).tenantId, P(req).id), q.from, q.to, q.params));
+  const q = parseQuery(req, rangeQ.extend({ params: codes.optional(), standard: standardQ }));
+  await send(res, req, rpt.custom(await getBundle(clientCtx(req).tenantId, P(req).id), q.from, q.to, q.params, q.standard));
 }));
 viewsRouter.get('/reports/trend', ...gate, asyncHandler(async (req, res) => {
   const q = parseQuery(req, rangeQ.extend({ param: z.string().regex(/^[A-Z0-9_]+$/), standard: standardQ }));

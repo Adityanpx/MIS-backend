@@ -136,7 +136,7 @@ describe('golden: dashboard (B6, B7)', () => {
 
 describe('golden: reports (B8)', () => {
   it('monthly Sep-2026: statistics over days with data only (D16)', () => {
-    const t = rpt.monthly(bundle, '2026-09', ['BGE_HRS', 'BGE_KWH']);
+    const t = rpt.monthly(bundle, '2026-09-01', '2026-09-30', ['BGE_HRS', 'BGE_KWH']);
     const f = (label: string) => t.footer!.find((x) => x.date === label)!;
     expect(f('Total')).toMatchObject({ BGE_HRS: 354, BGE_KWH: 224160 });
     near(f('Average').BGE_HRS as number, 16.86, 2);
