@@ -1,12 +1,15 @@
 import { many } from '../../db/sql';
 import { withTenant } from '../../db/tenant';
 import { tenantTx } from '../../lib/context';
-import { addDays, daysInclusive, maxDate, minDate, todayIST } from '../../lib/dates';
+import { addDays, daysInclusive, diffDays, maxDate, minDate, todayIST, type ISODate } from '../../lib/dates';
+import { D } from '../../lib/money';
 import type { ClientCtx } from '../../types/express';
 import { badge } from '../engine/core/dashboard';
 import { dayValue } from '../engine/core/derive';
 import { buildMis } from '../engine/core/mis';
 import { getBundle, latestDate } from '../engine/engine.service';
+import { evaluate, type Evaluation, type LcState } from '../lifecycle/evaluate';
+import { lifecycleRulesCached, loadLifecycleInputs } from '../lifecycle/lifecycle.service';
 import { listPlants } from '../plants/plants.service';
 import { buildAlerts, buildSummary, type PlantAlert } from './insights';
 
@@ -30,9 +33,30 @@ async function mapLimit<T, R>(items: T[], limit: number, fn: (x: T) => Promise<R
   return out;
 }
 
+/** An item in the action queue — something with an owner and a done-state. */
+interface ActionItem {
+  id: string;
+  plantId: string;
+  plantCode: string;
+  kind: 'returned_logsheet' | 'draft_logsheet' | 'pending_correction' | 'lab_exceedance' | 'stock_critical' | 'register_expired' | 'breakdown_critical';
+  title: string;
+  detail: string;
+  level: 'critical' | 'warning';
+}
+
+/** Billing / account lifecycle summary across all plants. */
+interface BillingCard {
+  state: LcState;
+  daysToNextChange: number | null;
+  nextState: LcState | null;
+  overdueAmount: number;
+  overdueInvoices: number;
+  worstInvoiceId: string | null;
+}
+
 /**
  * GET /api/v1/overview — the company home (PRD CA-01): one entry per plant the user can access, with
- * yesterday's logsheet status, the latest MIS figures, a 14-day sparkline, outlet compliance and alerts.
+ * yesterday's logsheet status, the latest MIS figures, an action queue, and billing status.
  * Tenant and plant list come from the verified ctx (listPlants), never from the request.
  */
 export async function overview(ctx: ClientCtx) {
@@ -58,6 +82,56 @@ export async function overview(ctx: ClientCtx) {
     ));
   const byPlant = new Map(statusRows.map((r) => [r.plant_id, r]));
 
+  // --- Billing / lifecycle evaluation (once for the whole tenant) ---
+  let billingCard: BillingCard | null = null;
+  const plantEvals = new Map<string, Evaluation>();
+  if (ctx.isClientAdmin && ids.length > 0) {
+    try {
+      const { lc, tolerance } = await lifecycleRulesCached();
+      const { plants: lcPlants } = await withTenant(tenantTx(ctx), (tx) =>
+        loadLifecycleInputs(tx, ctx.tenantId, today, lc, tolerance));
+      let worstState: LcState = 'active';
+      let worstRank = 0;
+      let totalOverdue = D(0);
+      let overdueCount = 0;
+      let worstInvoiceId: string | null = null;
+      let nearestChange: { on: ISODate; state: LcState } | null = null;
+      const RANK: Record<LcState, number> = { active: 0, grace: 1, expired: 2, read_only: 3, suspended: 4, terminated: 5 };
+      for (const { plant, input } of lcPlants) {
+        if (plant.setup_status === 'closed') continue;
+        const ev = evaluate(input, today, lc);
+        plantEvals.set(plant.id, ev);
+        if (RANK[ev.state] > worstRank) { worstState = ev.state; worstRank = RANK[ev.state]; }
+        if (ev.nextChange && (!nearestChange || ev.nextChange.on < nearestChange.on)) {
+          nearestChange = ev.nextChange;
+        }
+      }
+      // Sum overdue invoices across all open invoices for the tenant (deduplicated by id)
+      const seenInvoices = new Set<string>();
+      for (const { input } of lcPlants) {
+        for (const inv of input.invoices) {
+          if (seenInvoices.has(inv.id)) continue;
+          seenInvoices.add(inv.id);
+          if (inv.dueDate < today && D(inv.balance).gt(tolerance)) {
+            totalOverdue = totalOverdue.plus(inv.balance);
+            overdueCount++;
+            if (!worstInvoiceId) worstInvoiceId = inv.id;
+          }
+        }
+      }
+      billingCard = {
+        state: worstState,
+        daysToNextChange: nearestChange ? diffDays(today, nearestChange.on) : null,
+        nextState: nearestChange?.state ?? null,
+        overdueAmount: totalOverdue.toNumber(),
+        overdueInvoices: overdueCount,
+        worstInvoiceId,
+      };
+    } catch {
+      // billing evaluation failure must not break the overview
+    }
+  }
+
   const items = await mapLimit(plants, CONCURRENCY, async (p) => {
     const st = byPlant.get(p.id);
     const live = p.setupStatus === 'live';
@@ -71,7 +145,6 @@ export async function overview(ctx: ClientCtx) {
     let primary = null;
     let revenue = null;
     let compliance = null;
-    let spark: Array<{ date: string; value: number | null }> = [];
     let alerts: PlantAlert[] = [];
     if (live) {
       try {
@@ -91,10 +164,6 @@ export async function overview(ctx: ClientCtx) {
               today: first.today.act, mtdAvg: first.avgPerDay.mtd, mtd: first.mtd.act,
               badge: badge(first.mtdPct, first.direction),
             };
-            for (let i = SPARK_DAYS - 1; i >= 0; i--) {
-              const d = addDays(reportDate, -i);
-              spark.push({ date: d, value: d < p.misStart ? null : dayValue(b.data, b.derived, first.code, d) });
-            }
           }
           if (rev) revenue = { mtdAct: rev.mtd.act, mtdStd: rev.mtd.std, badge: badge(rev.mtdPct, rev.direction) };
           compliance = buildSummary(mis).compliance;
@@ -102,7 +171,6 @@ export async function overview(ctx: ClientCtx) {
         }
       } catch {
         // a plant whose engine fails must not break the whole overview; it shows "no data"
-        spark = [];
       }
     }
     if (expStatus === 'missing' || expStatus === 'draft' || expStatus === 'returned') {
@@ -120,29 +188,60 @@ export async function overview(ctx: ClientCtx) {
       reportDate, lastLogsheetDate: st?.last_date ?? null,
       expected: { date: expected, status: expStatus },
       submissions30d: { submitted: Math.min(st?.sub30 ?? 0, windowDays), days: windowDays },
-      primary, revenue, compliance, spark,
+      primary, revenue, compliance,
       alerts: alerts.slice(0, 6), alertCount: count,
     };
   });
 
+  // --- Build action queue: only actionable items with an owner and a done-state ---
+  const actions: ActionItem[] = [];
+  for (const p of items) {
+    if (p.expected.status === 'returned') {
+      actions.push({
+        id: `${p.plantId}:returned`, plantId: p.plantId, plantCode: p.code,
+        kind: 'returned_logsheet', level: 'warning',
+        title: `${p.code}: Logsheet returned`, detail: `The ${expected} logsheet needs resubmitting.`,
+      });
+    }
+    if (p.expected.status === 'draft') {
+      actions.push({
+        id: `${p.plantId}:draft`, plantId: p.plantId, plantCode: p.code,
+        kind: 'draft_logsheet', level: 'warning',
+        title: `${p.code}: Draft logsheet`, detail: `The ${expected} logsheet is saved but not submitted.`,
+      });
+    }
+    // Critical alerts that require action
+    for (const a of p.alerts) {
+      if (a.level !== 'critical') continue;
+      let kind: ActionItem['kind'] | null = null;
+      if (a.kind === 'lab') kind = 'lab_exceedance';
+      else if (a.kind === 'stock') kind = 'stock_critical';
+      else if (a.kind === 'register') kind = 'register_expired';
+      if (kind) {
+        actions.push({
+          id: `${p.plantId}:${a.id}`, plantId: p.plantId, plantCode: p.code,
+          kind, level: 'critical',
+          title: `${p.code}: ${a.title}`, detail: a.detail,
+        });
+      }
+    }
+  }
+
   const due = items.filter((i) => i.expected.status !== 'not_due');
   const done = due.filter((i) => ['submitted', 'corrected', 'checked', 'verified'].includes(i.expected.status));
-  const sum = (k: 'critical' | 'warning' | 'info') => items.reduce((s, i) => s + i.alertCount[k], 0);
-  const revAct = items.reduce((s, i) => s + (i.revenue?.mtdAct ?? 0), 0);
-  const revStd = items.reduce((s, i) => s + (i.revenue?.mtdStd ?? 0), 0);
   const liveItems = items.filter((i) => i.setupStatus === 'live');
   return {
     generatedAt: new Date().toISOString(),
     expectedDate: expected,
     plants: items,
+    actions,
+    billing: billingCard,
     totals: {
       plants: items.length,
       live: liveItems.length,
       settingsPending: items.filter((i) => i.setupStatus === 'settings_pending').length,
       expected: due.length,
       submitted: done.length,
-      alerts: { critical: sum('critical'), warning: sum('warning'), info: sum('info') },
-      revenueMtd: { act: revAct, std: revStd, badge: badge(revStd > 0 ? (revAct - revStd) / revStd : null, 'higher_better') },
       /** How many live plants are in a non-active billing state (grace, read-only, suspended, etc.). */
       accountHealth: {
         active: liveItems.filter((i) => i.accountState === 'active').length,

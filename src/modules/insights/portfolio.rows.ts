@@ -1,6 +1,9 @@
+import { addDays, diffDays, maxDate, type ISODate } from '../../lib/dates';
 import type { LOGSHEET_STATUSES, StandardKind } from '../../shared/enums';
 import type { Flag } from '../engine/core/types';
-import type { MisReport } from '../engine/core/mis';
+import type { MisReport, Bundle } from '../engine/core/mis';
+import { dayValue } from '../engine/core/derive';
+import { standardAt } from '../engine/core/effective';
 import { buildAlerts, type PlantAlert } from './insights';
 
 /**
@@ -53,11 +56,27 @@ export interface PortfolioRow {
   } | null;
   /** Revenue in ₹ million (the engine's unit), month to date, in the chosen standard. */
   revenue: { mtdAct: number | null; mtdStd: number | null; achievementPct: number | null } | null;
+  /** ₹ variance: mtdAct - mtdStd (negative = behind contract). In ₹ millions, same unit as revenue. */
+  revenueVariance: number | null;
   chemicals: { tracked: number; aboveStdMtd: number; belowMin: number };
   compliance: {
     outletToday: 'within' | 'exceeded' | 'no_data'; outletFailingToday: number; outletEventsMtd: number;
     worstRegister: 'ok' | 'expiring' | 'expired' | 'not_available';
+    /** Compliance rate over the period: fraction 0–1. null if no data. */
+    ratePeriod: number | null;
+    /** Consecutive breach-free days ending on reportDate. 0 if breached today. */
+    streakClean: number;
   };
+  /** Contract runway: days to omEnd, current contract year number, remaining ₹ value. */
+  contractRunway: {
+    daysToEnd: number;
+    contractYear: number | null;
+    totalYears: number | null;
+    /** Remaining contractual value in ₹ millions from current date to om_end. null if fees not configured. */
+    remainingValue: number | null;
+  } | null;
+  /** Last 14 days of key param values for a small sparkline. */
+  spark: Array<{ date: string; value: number | null }>;
   administrative: { staffAbsentToday: number | null; safetyDeficit: number; cashInHand: number | null; cashAlertLimit: number | null };
   maintenance: {
     enabled: boolean; openBreakdowns: number; criticalOpen: number; longestOpenDays: number | null; availabilityMtd: number | null;
@@ -77,7 +96,7 @@ export interface PortfolioSummary {
 }
 
 export type PlantInput =
-  | { kind: 'mis'; mis: MisReport; longOpenAlertDays: number }
+  | { kind: 'mis'; mis: MisReport; longOpenAlertDays: number; bundle: Bundle }
   | { kind: 'not_live' }
   | { kind: 'not_due' }
   | { kind: 'unavailable' };
@@ -129,12 +148,56 @@ function accountIssue(accountState: string): Pick<PortfolioIssue, 'level' | 'tit
   }
 }
 
+/** Build sparkline values: last 14 days of the first key parameter. */
+function buildSpark(bundle: Bundle, paramCode: string, reportDate: ISODate): Array<{ date: string; value: number | null }> {
+  const spark: Array<{ date: string; value: number | null }> = [];
+  for (let i = 13; i >= 0; i--) {
+    const d = addDays(reportDate, -i);
+    if (d < bundle.settings.plant.misStart) continue;
+    const v = dayValue(bundle.data, bundle.derived, paramCode, d);
+    spark.push({ date: d, value: v });
+  }
+  return spark;
+}
+
+/** Count consecutive breach-free days ending at reportDate by walking backwards through outlet lab data. */
+function breachStreak(bundle: Bundle, reportDate: ISODate): number {
+  const outletParams = bundle.settings.params.filter(
+    (p) => p.misSection === 'lab_outlet' || p.group === 'lab_outlet',
+  );
+  if (outletParams.length === 0) return 0;
+  const pk = bundle.settings.primaryStandard;
+
+  let streak = 0;
+  for (let i = 0; i < 90; i++) {
+    const d = addDays(reportDate, -i);
+    if (d < bundle.settings.plant.misStart) break;
+    let anyExceeded = false;
+    for (const p of outletParams) {
+      const v = dayValue(bundle.data, bundle.derived, p.code, d);
+      if (v === null) continue;
+      const std = standardAt(p, d, pk);
+      if (!std) continue;
+      const min = std.min ?? null;
+      const max = std.max ?? null;
+      if ((min !== null && v < min) || (max !== null && v > max)) {
+        anyExceeded = true;
+        break;
+      }
+    }
+    if (anyExceeded) break;
+    streak++;
+  }
+  return streak;
+}
+
 /**
  * One plant → its Portfolio row and its issues. `today` (IST) decides whether a missing logsheet is still pending
  * (warning) or overdue (critical).
  */
 export function buildPortfolioRow(
-  p: PortfolioPlant, input: PlantInput, opts: { standard: StandardKind | 'primary'; date: string; today: string },
+  p: PortfolioPlant, input: PlantInput,
+  opts: { standard: StandardKind | 'primary'; date: string; today: string; from: string; omStart: string; omEnd: string },
 ): { row: PortfolioRow; issues: PortfolioIssue[] } {
   const issues: PortfolioIssue[] = [];
   const add = (localId: string, i: Pick<PortfolioIssue, 'level' | 'category' | 'type' | 'title' | 'detail'>) =>
@@ -149,10 +212,22 @@ export function buildPortfolioRow(
     plantId: p.id, code: p.code, name: p.name, type: p.type, capacityMld: p.capacityMld, city: p.city,
     accountState: p.accountState, setupStatus: p.setupStatus,
   };
+
+  // Contract runway (always computed when omEnd is available)
+  const daysToEnd = diffDays(opts.today, opts.omEnd);
+  const contractRunway: PortfolioRow['contractRunway'] = {
+    daysToEnd: Math.max(0, daysToEnd),
+    contractYear: null,
+    totalYears: null,
+    remainingValue: null,
+  };
+
   const empty: Omit<PortfolioRow, keyof typeof base | 'logsheetStatus' | 'health' | 'issues'> = {
-    hasData: false, key: null, revenue: null,
+    hasData: false, key: null, revenue: null, revenueVariance: null,
     chemicals: { tracked: 0, aboveStdMtd: 0, belowMin: 0 },
-    compliance: { outletToday: 'no_data', outletFailingToday: 0, outletEventsMtd: 0, worstRegister: 'not_available' },
+    compliance: { outletToday: 'no_data', outletFailingToday: 0, outletEventsMtd: 0, worstRegister: 'not_available', ratePeriod: null, streakClean: 0 },
+    contractRunway,
+    spark: [],
     administrative: { staffAbsentToday: null, safetyDeficit: 0, cashInHand: null, cashAlertLimit: null },
     maintenance: { enabled: false, openBreakdowns: 0, criticalOpen: 0, longestOpenDays: null, availabilityMtd: null },
   };
@@ -168,7 +243,7 @@ export function buildPortfolioRow(
     return { row: { ...base, ...empty, logsheetStatus, health: health(p, issues, true), issues: count(issues) }, issues };
   }
 
-  const { mis } = input;
+  const { mis, bundle } = input;
   const d = mis.header.reportDate;
   const kind: StandardKind = opts.standard === 'primary' ? mis.header.primaryStandard : opts.standard;
 
@@ -234,6 +309,38 @@ export function buildPortfolioRow(
     : registerStatuses.every((s) => s === 'NOT_AVAILABLE') ? 'not_available' as const : 'ok' as const;
   const revAct = rk?.mtd.act ?? null;
   const revStd = rk?.mtd.std ?? null;
+  const revenueVariance = revAct !== null && revStd !== null ? revAct - revStd : null;
+
+  // --- compliance rate over the period ---
+  const outletEvents = mis.lab.outlet.reduce((a, l) => a + l.events.mtd, 0);
+  const outletTests = mis.lab.outlet.length * (mis.header.mtdDataDays || 1);
+  const ratePeriod = outletTests > 0 ? Math.max(0, 1 - outletEvents / outletTests) : null;
+  const streakClean = breachStreak(bundle, d);
+
+  // --- contract runway with year info ---
+  const currentYear = bundle.settings.contractYears.find((y) => d >= y.start && d <= y.end);
+  const totalYears = bundle.settings.contractYears.length || null;
+  let remainingValue: number | null = null;
+  if (bundle.settings.contractYears.length > 0) {
+    const configured = bundle.settings.contractYears.filter((y) => y.feeConfigured);
+    if (configured.length > 0) {
+      // Sum remaining daily fee from today to omEnd
+      remainingValue = 0;
+      for (const y of bundle.settings.contractYears) {
+        if (!y.feeConfigured) continue;
+        const yFrom = maxDate(opts.today, y.start);
+        if (yFrom > y.end) continue; // year already passed
+        const daysLeft = diffDays(yFrom, y.end) + 1;
+        const dailyFee = y.fixedFee / y.days;
+        remainingValue += dailyFee * daysLeft;
+      }
+      // Convert to ₹ millions for consistency with revenue
+      remainingValue = remainingValue / 1e6;
+    }
+  }
+
+  // --- sparkline: last 14 days of first key param ---
+  const spark = first ? buildSpark(bundle, first.code, d) : [];
 
   const row: PortfolioRow = {
     ...base,
@@ -250,6 +357,7 @@ export function buildPortfolioRow(
       mtdAct: revAct, mtdStd: revStd,
       achievementPct: revAct !== null && revStd !== null && revStd !== 0 ? (revAct / revStd) * 100 : null,
     } : null,
+    revenueVariance,
     chemicals: {
       tracked: mis.chemicals.length,
       aboveStdMtd: mis.chemicals.filter((c) => c.events.mtd > 0).length,
@@ -258,9 +366,18 @@ export function buildPortfolioRow(
     compliance: {
       outletToday: outletWithData.length === 0 ? 'no_data' : outletFailingToday > 0 ? 'exceeded' : 'within',
       outletFailingToday,
-      outletEventsMtd: mis.lab.outlet.reduce((a, l) => a + l.events.mtd, 0),
+      outletEventsMtd: outletEvents,
       worstRegister,
+      ratePeriod,
+      streakClean,
     },
+    contractRunway: {
+      daysToEnd: Math.max(0, daysToEnd),
+      contractYear: currentYear?.yearNo ?? null,
+      totalYears,
+      remainingValue,
+    },
+    spark,
     administrative: {
       staffAbsentToday: ls ? Number(mis.staff.total.absent) || 0 : null,
       safetyDeficit: mis.safety.rows.reduce((a, r) => a + Math.max(0, r.deficit ?? 0), 0),
