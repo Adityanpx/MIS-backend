@@ -1,4 +1,4 @@
-import { todayIST } from '../../lib/dates';
+import { addDays, todayIST } from '../../lib/dates';
 import { logger } from '../../lib/logger';
 import type { ClientCtx } from '../../types/express';
 import type { StandardKind } from '../../shared/enums';
@@ -66,5 +66,9 @@ export async function portfolio(ctx: ClientCtx, date: string, standard: Standard
   return { reportDate: date, today, standard, summary: summarize(rows, issues), rows, issues };
 }
 
-/** Lets the route default to "today" without importing lib/dates itself. */
-export const portfolioDefaultDate = (): string => todayIST();
+/**
+ * Portfolio defaults to **yesterday** (the latest date with complete data).
+ * Today's logsheet hasn't been submitted yet in almost every plant, so defaulting
+ * to today fills the screen with false "missing logsheet" warnings.
+ */
+export const portfolioDefaultDate = (): string => addDays(todayIST(), -1);

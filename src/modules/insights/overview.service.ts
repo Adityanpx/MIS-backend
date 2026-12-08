@@ -76,7 +76,11 @@ export async function overview(ctx: ClientCtx) {
     if (live) {
       try {
         const b = await getBundle(ctx.tenantId, p.id);
-        reportDate = latestDate(b);
+        // Use yesterday (expected) for the MIS report so that the KPI figures, compliance
+        // and alerts are anchored to the same date as the logsheet status check.  Fall back
+        // to the latest data day only when yesterday is outside the plant's reporting window.
+        const anchor = due && expected >= b.settings.plant.misStart ? expected : latestDate(b);
+        reportDate = anchor;
         if (reportDate) {
           const mis = buildMis(b, reportDate);
           const first = mis.keyParameters.find((r) => r.code !== 'REVENUE');
@@ -126,18 +130,26 @@ export async function overview(ctx: ClientCtx) {
   const sum = (k: 'critical' | 'warning' | 'info') => items.reduce((s, i) => s + i.alertCount[k], 0);
   const revAct = items.reduce((s, i) => s + (i.revenue?.mtdAct ?? 0), 0);
   const revStd = items.reduce((s, i) => s + (i.revenue?.mtdStd ?? 0), 0);
+  const liveItems = items.filter((i) => i.setupStatus === 'live');
   return {
     generatedAt: new Date().toISOString(),
     expectedDate: expected,
     plants: items,
     totals: {
       plants: items.length,
-      live: items.filter((i) => i.setupStatus === 'live').length,
+      live: liveItems.length,
       settingsPending: items.filter((i) => i.setupStatus === 'settings_pending').length,
       expected: due.length,
       submitted: done.length,
       alerts: { critical: sum('critical'), warning: sum('warning'), info: sum('info') },
       revenueMtd: { act: revAct, std: revStd, badge: badge(revStd > 0 ? (revAct - revStd) / revStd : null, 'higher_better') },
+      /** How many live plants are in a non-active billing state (grace, read-only, suspended, etc.). */
+      accountHealth: {
+        active: liveItems.filter((i) => i.accountState === 'active').length,
+        grace: liveItems.filter((i) => i.accountState === 'grace').length,
+        readOnly: liveItems.filter((i) => i.accountState === 'read_only').length,
+        suspended: liveItems.filter((i) => i.accountState === 'suspended').length,
+      },
     },
   };
 }
