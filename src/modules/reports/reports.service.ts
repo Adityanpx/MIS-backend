@@ -60,19 +60,7 @@ export function monthly(b: Bundle, from: string | undefined, to: string | undefi
   return dailySheet(b, r, ps, wholeMonth ? `Monthly report ${r.from.slice(0, 7)}` : `Daily values ${r.from} to ${r.to}`);
 }
 
-/**
- * The MIS "daily sheet": one row per date between from and to for up to 4 SUM parameters (value + running total),
- * footer over the days with data. Parameters this plant does not have are left out (never an error), so the
- * same four codes work for every plant. Used by the MIS page and the MIS PDF.
- */
-export function daily(b: Bundle, from: string | undefined, to: string | undefined, codes: string[]): ReportTable {
-  const ps = codes.slice(0, 4)
-    .map((c) => b.settings.params.find((x) => x.code === c))
-    .filter((p): p is ParamDef => !!p && p.aggregation === 'sum');
-  const r = range(b, from, to);
-  return dailySheet(b, r, ps, `Daily sheet ${r.from} to ${r.to}`);
-}
-
+/** One row per date between from and to for up to 4 SUM parameters (value + running total), footer over the days with data. */
 function dailySheet(b: Bundle, r: { from: string; to: string; days: number }, ps: ParamDef[], title: string): ReportTable {
   const cum = new Map(ps.map((p) => [p.code, 0]));
   const stats = new Map(ps.map((p) => [p.code, [] as number[]]));

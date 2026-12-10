@@ -14,6 +14,7 @@ import { buildDashboard } from '../engine/core/dashboard';
 import { buildMis } from '../engine/core/mis';
 import { getBundle, latestDate } from '../engine/engine.service';
 import { tablePdf } from '../pdf/pdf.service';
+import { DRILL_VIEWS, STAFF_FIELDS, drill } from './drill';
 import * as rpt from './reports.service';
 import { tableToXlsx, type ReportTable } from './table';
 
@@ -73,9 +74,16 @@ viewsRouter.get('/reports/monthly', ...gate, asyncHandler(async (req, res) => {
   const to = q.month ? monthEnd(`${q.month}-01`) : q.to;
   await send(res, req, rpt.monthly(await getBundle(clientCtx(req).tenantId, P(req).id), from, to, q.params));
 }));
-viewsRouter.get('/reports/daily', ...gate, asyncHandler(async (req, res) => {
-  const q = parseQuery(req, rangeQ.extend({ params: codes }));
-  await send(res, req, rpt.daily(await getBundle(clientCtx(req).tenantId, P(req).id), q.from, q.to, q.params));
+/** The day-by-day values behind one figure of the MIS report (also as Excel / PDF). */
+const drillQ = rangeQ.extend({
+  view: z.enum(DRILL_VIEWS),
+  item: z.string().min(1).max(120),
+  field: z.enum(STAFF_FIELDS).optional(),
+  standard: standardQ,
+});
+viewsRouter.get('/reports/drill', ...gate, asyncHandler(async (req, res) => {
+  const q = parseQuery(req, drillQ);
+  await send(res, req, drill(await getBundle(clientCtx(req).tenantId, P(req).id), q));
 }));
 viewsRouter.get('/reports/custom', ...gate, asyncHandler(async (req, res) => {
   const q = parseQuery(req, rangeQ.extend({ params: codes.optional(), standard: standardQ }));

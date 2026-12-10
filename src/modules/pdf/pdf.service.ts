@@ -1,7 +1,7 @@
 import { env } from '../../config/env';
 import { exec, many, maybeOne, one } from '../../db/sql';
 import { withTenant } from '../../db/tenant';
-import { formatDisplayDate, monthStart } from '../../lib/dates';
+import { formatDisplayDate } from '../../lib/dates';
 import { badRequest } from '../../lib/errors';
 import { logger } from '../../lib/logger';
 import { readStoredFile } from '../exports/download';
@@ -10,7 +10,6 @@ import { buildMis } from '../engine/core/mis';
 import { getBundle } from '../engine/engine.service';
 import { signedUrlOrNull, storage, tenantKey } from '../files/storage';
 import { platformName } from '../platform/settings.service';
-import { daily } from '../reports/reports.service';
 import type { ReportTable } from '../reports/table';
 import { renderPdf } from './browser';
 import { dashboardHtml } from './templates/dashboard';
@@ -18,8 +17,6 @@ import { logsheetHtml } from './templates/logsheet';
 import { misHtml, type MisFilter } from './templates/mis';
 import { tableHtml } from './templates/table';
 
-/** The four parameters of the MIS day-by-day sheet: inflow, EB power, BGE hours, BGE power. */
-export const DAILY_SHEET_CODES = ['INFLOW', 'EB_KWH', 'BGE_HRS', 'BGE_KWH'];
 export type DocType = 'logsheet' | 'mis' | 'dashboard';
 const MON = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];
 
@@ -44,11 +41,7 @@ export async function documentHtml(
   // archived (auto) MIS: Daily · the plant's primary standard; the MIS page's Download passes the user's own filter
   if (doc === 'mis') {
     const f: MisFilter = filter ?? { period: 'today', kind: b.settings.primaryStandard };
-    const ms = b.settings.plant.misStart;
-    // the day-by-day sheet for every period longer than one day (a Daily MIS has nothing to list)
-    const from = f.period === 'mtd' ? (monthStart(d) > ms ? monthStart(d) : ms) : f.period === 'utd' ? ms : f.period === 'range' && f.from ? f.from : null;
-    const dailyTable = from && from < d ? daily(b, from, d, DAILY_SHEET_CODES) : null;
-    return misHtml(buildMis(b, d, { generatedAt: meta.generatedAt }, f.from), meta, f, dailyTable);
+    return misHtml(buildMis(b, d, { generatedAt: meta.generatedAt }, f.from), meta, f);
   }
   if (doc === 'dashboard') return dashboardHtml(buildDashboard(b, d), meta);
   return logsheetHtml(b, d, meta);
