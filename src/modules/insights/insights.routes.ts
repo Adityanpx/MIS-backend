@@ -12,6 +12,7 @@ import { STANDARD_KINDS } from '../../shared/enums';
 import { isoDate } from '../../shared/schemas/common';
 import { DEFAULT_DASHBOARD_WIDGETS, dashboardLayoutBody, type DashboardLayout } from '../../shared/schemas/dashboard';
 import { tablesToXlsx } from '../reports/table';
+import { analytics, analyticsDaily, DETAIL_KINDS } from './overview.analytics';
 import { overview } from './overview.service';
 import { portfolioTables } from './portfolio.export';
 import { portfolio, portfolioDefaultDate } from './portfolio.service';
@@ -19,6 +20,23 @@ import { portfolio, portfolioDefaultDate } from './portfolio.service';
 /** Mounted at /api/v1/overview (after authClient + requireTermsAccepted). */
 export const overviewRouter = Router();
 overviewRouter.get('/', asyncHandler(async (req, res) => ok(res, await overview(clientCtx(req)))));
+
+const analyticsQuery = z.object({ from: isoDate, to: isoDate }).strict();
+overviewRouter.get('/analytics', asyncHandler(async (req, res) => {
+  const q = parseQuery(req, analyticsQuery);
+  ok(res, await analytics(clientCtx(req), q.from, q.to));
+}));
+const csv = <T extends z.ZodTypeAny>(item: T) => z.string().transform((s) => s.split(',').filter(Boolean)).pipe(z.array(item).max(60));
+const dailyQuery = z.object({
+  from: isoDate, to: isoDate,
+  kinds: csv(z.enum(DETAIL_KINDS)).refine((a) => a.length > 0),
+  chem: z.string().regex(/^[A-Z0-9_]+$/).optional(),
+  plants: csv(z.string().uuid()).optional(),
+}).strict();
+overviewRouter.get('/analytics/daily', asyncHandler(async (req, res) => {
+  const q = parseQuery(req, dailyQuery);
+  ok(res, await analyticsDaily(clientCtx(req), { from: q.from, to: q.to, kinds: q.kinds, chem: q.chem, plantIds: q.plants }));
+}));
 
 /** Mounted at /api/v1/company/portfolio (v1.1, MGT-11): Client Admin or Management, read-only. */
 export const portfolioRouter = Router();

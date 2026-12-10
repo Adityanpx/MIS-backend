@@ -1,5 +1,6 @@
 import type { MisReport, ParamRowOut } from '../../engine/core/mis';
 import type { StandardKind } from '../../../shared/enums';
+import type { ReportTable } from '../../reports/table';
 import { BASE_CSS, cls, dt, esc, footer, n } from './html';
 
 export type MisPeriod = 'today' | 'mtd' | 'utd' | 'range' | 'all';
@@ -27,6 +28,8 @@ export function misHtml(
   m: MisReport,
   meta: { version: number; platform: string; logoUrl?: string | null },
   filter: MisFilter,
+  /** The day-by-day sheet (Monthly / Yearly / UTD / Custom); printed first, like the on-screen report. */
+  daily?: ReportTable | null,
 ): string {
   const h = m.header;
   const { period, kind } = filter;
@@ -152,6 +155,23 @@ export function misHtml(
     ? `Dates <b>${dt(h.rangeFrom)} – ${dt(h.rangeTo)}</b>`
     : `Report date <b>${dt(h.reportDate)}</b>`;
 
+  // ---------------------------------------------------------------- daily sheet (date × parameter, with running totals)
+  const sheetTitle = (() => {
+    if (effPeriod === 'mtd') return `Monthly Report – ${h.reportDate.slice(0, 7)}`;
+    if (effPeriod === 'utd') return 'Up to date Report';
+    if (hasRange && h.rangeFrom.slice(5) === '01-01' && h.rangeFrom.slice(0, 4) === h.rangeTo.slice(0, 4)) return `Yearly Report – ${h.rangeTo.slice(0, 4)}`;
+    return hasRange ? `Report – ${dt(h.rangeFrom)} to ${dt(h.rangeTo)}` : `Daily Report – ${dt(h.reportDate)}`;
+  })();
+  const dailySection = daily && daily.columns.length > 1 ? `<section class="sheet"><table>
+    <tr>${daily.columns.map((c) => `<th>${esc(c.header)}</th>`).join('')}</tr>
+    ${daily.rows.map((r) => `<tr>${daily.columns.map((c, i) => i === 0
+      ? `<td>${esc(String(r[c.key] ?? ''))}</td>`
+      : `<td class="num">${n(r[c.key] as number | null, 2)}</td>`).join('')}</tr>`).join('')}
+    ${(daily.footer ?? []).map((r) => `<tr class="foot">${daily.columns.map((c, i) => i === 0
+      ? `<td><b>${esc(String(r[c.key] ?? ''))}</b></td>`
+      : `<td class="num"><b>${r[c.key] === null || r[c.key] === undefined || c.key.endsWith('_cum') ? '' : n(r[c.key] as number, r.date === 'Days with data' ? 0 : 2)}</b></td>`).join('')}</tr>`).join('')}
+  </table></section>` : '';
+
   const footerMeta = { generatedAt: m.meta.generatedAt, version: meta.version,
     status: h.logsheet ? `${h.logsheet.status} v${h.logsheet.version}` : 'No logsheet', platform: meta.platform };
 
@@ -166,6 +186,10 @@ export function misHtml(
     h3 .note { font-weight: 400; font-size: 9px; color: #444; }
     td, th { padding: 3px ${wide ? 3 : 5}px; }
     th { text-align: center; }
+    .banner { display: flex; justify-content: space-between; align-items: center; background: #1f3864; color: #fff; padding: 6px 10px; border-radius: 4px; margin-bottom: 6px; }
+    .banner h2 { font-size: 16px; } .banner b { color: #ffe600; }
+    .sheet td, .sheet th { font-size: 8px; padding: 1.5px 4px; } .sheet tr:nth-child(even) td { background: #eef2fa; }
+    .sheet tr.foot td { background: #cfe2f7; }
     .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
   </style></head><body>
     <div class="hdr">
@@ -176,6 +200,7 @@ export function misHtml(
       </div>
       <div style="text-align:right">${dateLabel}</div>
     </div>
+    ${dailySection ? `<div class="banner"><h2>${esc(sheetTitle)}</h2><div>Plant Name: <b>${esc(h.plantName)}</b></div></div>${dailySection}` : ''}
     <p class="filter">${PERIOD_TITLE[effPeriod]} · ${KIND_LABEL[kind]} <span class="muted" style="font-weight:400">— ${days}</span></p>
     <section><h3>KEY PARAMETERS</h3><table>${head('PARAMETER')}${keyRows}</table></section>
     ${m.chemicals.length ? `<section><h3>CHEMICALS &amp; CONSUMABLES</h3><table>${head('ITEM', 'BALANCE')}${chemRows}</table></section>` : ''}

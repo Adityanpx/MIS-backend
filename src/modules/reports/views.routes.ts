@@ -66,6 +66,10 @@ viewsRouter.get('/reports/monthly', ...gate, asyncHandler(async (req, res) => {
   const q = parseQuery(req, z.object({ month: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/), params: codes }).passthrough());
   await send(res, req, rpt.monthly(await getBundle(clientCtx(req).tenantId, P(req).id), q.month, q.params));
 }));
+viewsRouter.get('/reports/daily', ...gate, asyncHandler(async (req, res) => {
+  const q = parseQuery(req, rangeQ.extend({ params: codes }));
+  await send(res, req, rpt.daily(await getBundle(clientCtx(req).tenantId, P(req).id), q.from, q.to, q.params));
+}));
 viewsRouter.get('/reports/custom', ...gate, asyncHandler(async (req, res) => {
   const q = parseQuery(req, rangeQ.extend({ params: codes.optional() }));
   await send(res, req, rpt.custom(await getBundle(clientCtx(req).tenantId, P(req).id), q.from, q.to, q.params));
