@@ -12,15 +12,19 @@ import { goldenInput } from '../golden/fixture';
 /** Pure Portfolio rules (MGT-11, T24) on the golden plant — no database. */
 const D = '2026-09-21';
 const TODAY = '2026-09-25';
-const opts = { standard: 'primary' as const, date: D, today: TODAY };
+const opts = { standard: 'primary' as const, date: D, today: TODAY, from: D, omStart: '2025-01-01', omEnd: '2030-12-31' };
 const plant = (over: Partial<PortfolioPlant> = {}): PortfolioPlant => ({
   id: 'p-1', code: 'STP-01', name: 'Alpha STP', type: 'STP', capacityMld: 10, city: null,
   accountState: 'active', setupStatus: 'live', ...over,
 });
 const misOf = (settings: EngineSettings, data: EngineData, d = D) =>
   buildMis({ settings, data, derived: computeDerived(settings, data, d) } satisfies Bundle, d);
-const misInput = (settings: EngineSettings, data: EngineData, d = D): PlantInput =>
-  ({ kind: 'mis', mis: misOf(settings, data, d), longOpenAlertDays: settings.maintenance.longOpenAlertDays });
+const bundleOf = (settings: EngineSettings, data: EngineData, d = D): Bundle =>
+  ({ settings, data, derived: computeDerived(settings, data, d) });
+const misInput = (settings: EngineSettings, data: EngineData, d = D): PlantInput => {
+  const bundle = bundleOf(settings, data, d);
+  return { kind: 'mis', mis: buildMis(bundle, d), longOpenAlertDays: settings.maintenance.longOpenAlertDays, bundle };
+};
 
 describe('portfolio rows and issues', () => {
   it('golden day: the row carries the MIS figures, and MIS-derived issues match the dashboard alerts (critical + warning)', () => {
@@ -144,7 +148,7 @@ describe('portfolio rows and issues', () => {
     const firstWarning = issues.findIndex((i) => i.level === 'warning');
     if (firstWarning >= 0) expect(issues.slice(firstWarning).every((i) => i.level === 'warning')).toBe(true);
 
-    const [plantsSheet, issuesSheet] = portfolioTables({ reportDate: D, today: TODAY, standard: 'primary', summary: s, rows, issues });
+    const [plantsSheet, issuesSheet] = portfolioTables({ reportDate: D, today: TODAY, standard: 'primary', period: null, periodFrom: null, summary: s, rows, issues });
     expect(plantsSheet!.rows).toHaveLength(3);
     expect(issuesSheet!.rows).toHaveLength(issues.length);
     expect(plantsSheet!.footer![0]).toMatchObject({ logsheet: '1 / 2 submitted', critical: s.issues.critical });

@@ -15,7 +15,7 @@ import { tablesToXlsx } from '../reports/table';
 import { analytics, analyticsDaily, DETAIL_KINDS } from './overview.analytics';
 import { overview } from './overview.service';
 import { portfolioTables } from './portfolio.export';
-import { portfolio, portfolioDefaultDate } from './portfolio.service';
+import { portfolio, portfolioDefaultDate, PORTFOLIO_PERIODS } from './portfolio.service';
 
 /** Mounted at /api/v1/overview (after authClient + requireTermsAccepted). */
 export const overviewRouter = Router();
@@ -42,12 +42,17 @@ overviewRouter.get('/analytics/daily', asyncHandler(async (req, res) => {
 export const portfolioRouter = Router();
 const portfolioQuery = z.object({
   date: isoDate.optional(),
+  period: z.enum(PORTFOLIO_PERIODS).optional(),
   standard: z.enum([...STANDARD_KINDS, 'primary']).default('primary'),
   format: z.enum(['json', 'xlsx']).default('json'),
 }).strict();
 portfolioRouter.get('/', asyncHandler(async (req, res) => {
   const q = parseQuery(req, portfolioQuery);
-  const report = await portfolio(clientCtx(req), q.date ?? portfolioDefaultDate(), q.standard);
+  const report = await portfolio(clientCtx(req), {
+    date: q.date ?? portfolioDefaultDate(),
+    period: q.period ?? null,
+    standard: q.standard,
+  });
   if (q.format === 'xlsx') {
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     res.setHeader('Content-Disposition', `attachment; filename="Portfolio-${report.reportDate}.xlsx"`);
