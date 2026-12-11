@@ -3,12 +3,15 @@ import { z } from 'zod';
 import { maybeOne, one } from '../../db/sql';
 import { withTenant } from '../../db/tenant';
 import { clientCtx, tenantTx } from '../../lib/context';
-import { forbidden, notFound } from '../../lib/errors';
+import { badRequest, forbidden, notFound } from '../../lib/errors';
 import { asyncHandler, noContent, ok } from '../../lib/http';
 import { parseBody, parseQuery } from '../../lib/validate';
 import { accountState } from '../../middleware/account-state';
 import { plantAccess } from '../../middleware/plant-access';
 import { STANDARD_KINDS } from '../../shared/enums';
+import { env } from '../../config/env';
+import { renderPdf } from '../pdf/browser';
+import { dailyReportHtml } from '../pdf/templates/daily-report';
 import { isoDate } from '../../shared/schemas/common';
 import { DEFAULT_DASHBOARD_WIDGETS, dashboardLayoutBody, type DashboardLayout } from '../../shared/schemas/dashboard';
 import { tablesToXlsx } from '../reports/table';
@@ -32,10 +35,22 @@ const dailyQuery = z.object({
   kinds: csv(z.enum(DETAIL_KINDS)).refine((a) => a.length > 0),
   chem: z.string().regex(/^[A-Z0-9_]+$/).optional(),
   plants: csv(z.string().uuid()).optional(),
+  format: z.enum(['json', 'pdf']).default('json'),
+  /** Heading of the PDF: the title shown on screen. */
+  title: z.string().max(120).optional(),
 }).strict();
 overviewRouter.get('/analytics/daily', asyncHandler(async (req, res) => {
   const q = parseQuery(req, dailyQuery);
-  ok(res, await analyticsDaily(clientCtx(req), { from: q.from, to: q.to, kinds: q.kinds, chem: q.chem, plantIds: q.plants }));
+  const report = await analyticsDaily(clientCtx(req), { from: q.from, to: q.to, kinds: q.kinds, chem: q.chem, plantIds: q.plants });
+  if (q.format === 'pdf') {
+    if (!env.PDF_ENABLED) throw badRequest('PDF_DISABLED', 'PDF generation is turned off.');
+    const title = q.title ?? 'Daily report';
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="${title.replace(/[^A-Za-z0-9 _-]+/g, '').trim()} ${q.from} to ${q.to}.pdf"`);
+    res.send(await renderPdf(dailyReportHtml(report, title), { format: 'A4', landscape: true }));
+    return;
+  }
+  ok(res, report);
 }));
 
 /** Mounted at /api/v1/company/portfolio (v1.1, MGT-11): Client Admin or Management, read-only. */

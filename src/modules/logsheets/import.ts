@@ -2,7 +2,8 @@
  * Excel import for Daily Logsheets.
  *
  *   1) GET  /import/template?from=YYYY-MM-DD&to=YYYY-MM-DD
- *      Streams a workbook with one row per date, one column per typed parameter, the standard
+ *      Streams a workbook with one row per date, one column per typed parameter, a locked formula
+ *      column per calculated parameter (e.g. DG power generation), the standard
  *      row locked below each header, and a hidden `_meta` sheet carrying the plant id and the
  *      column → parameter-code mapping (so renames and reorders by the user are tolerated).
  *
@@ -24,6 +25,7 @@ import type { Buffer as NodeBuffer } from 'node:buffer';
 import { exec, many, one } from '../../db/sql';
 import { withTenant, type Tx } from '../../db/tenant';
 import { tenantTx } from '../../lib/context';
+import { parseFormula, type FormulaNode } from '../../shared/formula';
 import { addDays, daysInclusive, formatDisplayDate, todayIST } from '../../lib/dates';
 import { conflict, unprocessable } from '../../lib/errors';
 import type { RequestMeta } from '../../lib/request-meta';
@@ -109,6 +111,39 @@ function standardCellText(s: EngineSettings, p: ParamDef, from: string, to: stri
   return segments.map((seg, i) => (i === 0 ? `Std: ${seg.text}` : `(from ${seg.from}: ${seg.text})`)).join(' ');
 }
 
+/**
+ * The Excel version of a calculated parameter's formula for one row, so the user sees the result while typing.
+ * Display only: calculated columns are not in `_meta`, so an import never reads them and the engine recalculates.
+ * Returns null when a code is neither a column nor a constant on that date.
+ */
+function excelFormula(
+  s: EngineSettings, formula: string, d: string, address: (code: string) => string | null,
+): string | null {
+  const inputs = new Set<string>();
+  let unknown = false;
+  const text = (n: FormulaNode): string => {
+    switch (n.t) {
+      case 'num': return String(n.v);
+      case 'neg': return `(-${text(n.e)})`;
+      case 'bin': return `(${text(n.a)}${n.op}${text(n.b)})`;
+      case 'fn': return `${n.name}(${n.args.map(text).join(',')})`;
+      case 'ref': {
+        const cell = address(n.code);
+        if (cell) { inputs.add(cell); return cell; }
+        const c = s.constants[n.code];
+        const v = c ? valueAt(c, d) : undefined;
+        if (v === undefined || v === null) unknown = true;
+        return String(v);
+      }
+    }
+  };
+  const body = text(parseFormula(formula));
+  if (unknown) return null;
+  // Stay blank until every input of the row is filled, as the engine does.
+  const guarded = inputs.size ? `IF(COUNT(${[...inputs].join(',')})<${inputs.size},"",${body})` : body;
+  return `IFERROR(${guarded},"")`;
+}
+
 /** Build the .xlsx the user downloads and fills in. */
 export async function templateWorkbook(ctx: ClientCtx, plant: PlantCtx, from: string, to: string): Promise<NodeBuffer> {
   const b = await getBundle(ctx.tenantId, plant.id);
@@ -116,7 +151,10 @@ export async function templateWorkbook(ctx: ClientCtx, plant: PlantCtx, from: st
   // Parameters active anywhere inside the range (stocks are typed as separate consumed/received codes too).
   const codes = new Set<string>();
   for (let d = from; d <= to; d = addDays(d, 1)) for (const p of typedParams(s, d)) codes.add(p.code);
-  const params = s.params.filter((p) => codes.has(p.code)).sort((a, x) => a.block - x.block || a.order - x.order);
+  const activeInRange = (p: ParamDef) => (!p.activeFrom || p.activeFrom <= to) && (!p.activeTo || p.activeTo >= from);
+  const isCalculated = (p: ParamDef) => p.inputMode === 'calculated' && !!p.formula;
+  const params = s.params.filter((p) => codes.has(p.code) || (isCalculated(p) && activeInRange(p)))
+    .sort((a, x) => a.block - x.block || a.order - x.order);
 
   const wb = new ExcelJS.Workbook();
   wb.creator = 'OMMIS';
@@ -134,7 +172,8 @@ export async function templateWorkbook(ctx: ClientCtx, plant: PlantCtx, from: st
 
   // Row 1 — Header (parameter name with its unit). Plain and slightly bold.
   const hdr = ws.getRow(1);
-  hdr.values = [DATE_HDR, ...params.map((p) => `${p.name}${p.unit ? ` (${p.unit})` : ''}`)];
+  hdr.values = [DATE_HDR, ...params.map((p) =>
+    `${p.name}${p.unit ? ` (${p.unit})` : ''}${isCalculated(p) ? ' - auto' : ''}`)];
   hdr.height = 32;
   hdr.eachCell((c) => {
     c.font = { ...base, bold: true };
@@ -157,6 +196,7 @@ export async function templateWorkbook(ctx: ClientCtx, plant: PlantCtx, from: st
   // NB: dates.ts has `diffDays(a, b) = b - a`; use daysInclusive so the loop runs forwards
   // and the whole range is written.
   const totalDays = daysInclusive(from, to);
+  const columnOf = new Map(params.map((p, i) => [p.code, i + 2])); // +2 because column A is Date
   for (let i = 0; i < totalDays; i++) {
     const d = addDays(from, i);
     const r = ws.getRow(3 + i);
@@ -181,6 +221,17 @@ export async function templateWorkbook(ctx: ClientCtx, plant: PlantCtx, from: st
         cell.protection = { locked: true };
         cell.font = { ...base, color: { argb: 'FF999999' } };
         cell.alignment = { horizontal: 'center', vertical: 'middle' };
+        continue;
+      }
+      if (isCalculated(p)) {
+        const formula = excelFormula(s, p.formula!, d, (code) => {
+          const col = columnOf.get(code);
+          return col ? r.getCell(col).address : null;
+        });
+        if (formula) cell.value = { formula, date1904: false };
+        cell.numFmt = p.decimals > 0 ? `0.${'0'.repeat(Math.min(p.decimals, 6))}` : '0';
+        cell.protection = { locked: true };
+        cell.font = { ...base, italic: true, color: { argb: 'FF666666' } };
         continue;
       }
       cell.protection = { locked: false };
@@ -217,7 +268,8 @@ export async function templateWorkbook(ctx: ClientCtx, plant: PlantCtx, from: st
   meta.addRow(['CREATED_AT', new Date().toISOString()]);
   meta.addRow([]);
   meta.addRow(['col', 'param_code', 'param_id']);
-  params.forEach((p, i) => meta.addRow([i + 2, p.code, p.id])); // +2 because column A is Date
+  // Typed columns only: calculated ones are never imported.
+  for (const p of params) if (!isCalculated(p)) meta.addRow([columnOf.get(p.code), p.code, p.id]);
   await meta.protect('', { selectLockedCells: false, selectUnlockedCells: false });
 
   const out = await wb.xlsx.writeBuffer();
