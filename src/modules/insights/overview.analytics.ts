@@ -125,7 +125,7 @@ export async function analytics(ctx: ClientCtx, from: string, to: string) {
 }
 
 // ------------------------------------------------------------------ plant-by-plant daily detail
-export const DETAIL_KINDS = ['treated', 'power', 'chemical', 'inlet', 'outlet'] as const;
+export const DETAIL_KINDS = ['treated', 'power', 'biogas', 'chemical', 'inlet', 'outlet'] as const;
 export type DetailKind = (typeof DETAIL_KINDS)[number];
 type Cell = string | number | null;
 interface Col { key: string; header: string; std?: string | null; decimals?: number }
@@ -237,10 +237,10 @@ export async function analyticsDaily(
           const t = sumTable(b, w, 'treated', 'Treated volume', [{ key: 'v', header: 'Treated volume (MLD)', codes: ['INFLOW'] }]);
           if (t) tables.push(t);
         } else if (k === 'power') {
-          const t = sumTable(b, w, 'power', 'Power consumed', [
-            { key: 'eb', header: 'EB power (kWh)', codes: ['EB_KWH'] }, { key: 'dg', header: 'DG power (kWh)', codes: ['DG_KWH'] },
-            { key: 'bge', header: 'BGE power (kWh)', codes: ['BGE_KWH'] }, { key: 'total', header: 'Total power (kWh)', codes: POWER_CODES },
-          ]);
+          const t = sumTable(b, w, 'power', 'Total Board Electricity Consumed', [{ key: 'eb', header: 'Board electricity (kWh)', codes: ['EB_KWH'] }]);
+          if (t) tables.push(t);
+        } else if (k === 'biogas') {
+          const t = sumTable(b, w, 'biogas', 'Total Biogas Power Generated', [{ key: 'bge', header: 'Biogas power (kWh)', codes: ['BGE_KWH'] }]);
           if (t) tables.push(t);
         } else if (k === 'chemical') {
           for (const i of chemicals(b)) if (!o.chem || i.code === o.chem) tables.push(chemTable(b, w, i));
