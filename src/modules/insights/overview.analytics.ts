@@ -451,6 +451,284 @@ export async function plantFull(ctx: ClientCtx, from: string, to: string, plantI
   }
 }
 
+// ------------------------------------------------------------------ plant-user card drill-down (one card, one plant)
+export const PLANT_DAILY_KINDS = ['key', 'quality', 'chemical', 'staff', 'safety', 'expense'] as const;
+export type PlantDailyKind = (typeof PLANT_DAILY_KINDS)[number];
+export interface PlantDailyCol {
+  key: string;
+  header: string;
+  decimals: number;
+}
+export interface PlantDailyFoot {
+  label: string;
+  value: number | null;
+  unit: string;
+  days?: boolean;
+  exceeded?: boolean;
+}
+export interface PlantDaily {
+  code: string;
+  title: string;
+  unit: string;
+  kind: PlantDailyKind;
+  columns: PlantDailyCol[];
+  rows: Array<Record<string, Cell>>;
+  footer: PlantDailyFoot[];
+  dataDays: number;
+}
+
+/** The day-by-day table behind one plant-user card, plus the Total/Average/Minimum/Maximum/Limit footer. */
+export async function plantDaily(
+  ctx: ClientCtx,
+  o: { from: string; to: string; plantId?: string; kind: PlantDailyKind; code: string },
+): Promise<PlantDaily | null> {
+  checkRange(o.from, o.to);
+  const live = (await listPlants(ctx)).filter((p) => p.setupStatus === 'live').slice(0, MAX_PLANTS);
+  const plant = (o.plantId ? live.find((p) => p.id === o.plantId) : undefined) ?? live[0];
+  if (!plant) return null;
+  const b = await getBundle(ctx.tenantId, plant.id);
+  const w = windowOf(b, o.from, o.to);
+  if (!w) return null;
+  const allDays = [...eachDay(w)];
+
+  const foot = (label: string, value: number | null, unit: string): PlantDailyFoot => ({
+    label,
+    value,
+    unit,
+  });
+  const limitFoot = (vals: number[], standard: number | null): PlantDailyFoot => {
+    const n = standard === null ? 0 : vals.filter((v) => v > standard).length;
+    return { label: 'Limit Reached / Exceeded', value: n, unit: '', days: true, exceeded: n > 0 };
+  };
+  /** Date + Actual + Cumulative table for a single running-sum parameter. */
+  const sumCardDaily = (
+    seriesCode: string,
+    unit: string,
+    decimals: number,
+    standard: number | null,
+  ): Partial<PlantDaily> => {
+    let cum = 0;
+    const rows = allDays.map((d) => {
+      const v = dayValue(b.data, b.derived, seriesCode, d);
+      if (v !== null) cum += v;
+      return { date: d, value: v, cumulative: v === null ? null : cum } as Record<string, Cell>;
+    });
+    const vals = nums(series(b, seriesCode, w));
+    const { avg, min, max } = statsOf(vals);
+    return {
+      unit,
+      columns: [
+        { key: 'value', header: `Actual Value (${unit})`, decimals },
+        { key: 'cumulative', header: `Cumulative Value (${unit})`, decimals },
+      ],
+      rows,
+      footer: [
+        foot('Total', sumOf(vals), unit),
+        foot('Average', avg, unit),
+        foot('Minimum', min, unit),
+        foot('Maximum', max, unit),
+        limitFoot(vals, standard),
+      ],
+      dataDays: vals.length,
+    };
+  };
+
+  const base = { code: o.code, kind: o.kind };
+  if (o.kind === 'key') {
+    const p = paramDef(b, o.code);
+    if (!p) return null;
+    let std = contractStandardOf(b, o.code, w);
+    if (o.code === 'INFLOW' && std === null && plant.capacityMld > 0) std = plant.capacityMld;
+    return {
+      ...base,
+      title: p.shortName ?? p.name,
+      ...sumCardDaily(o.code, p.unit, p.decimals, std),
+    } as PlantDaily;
+  }
+  if (o.kind === 'quality') {
+    const p = paramDef(b, o.code);
+    if (!p) return null;
+    const rows = allDays.map(
+      (d) => ({ date: d, value: dayValue(b.data, b.derived, p.code, d) }) as Record<string, Cell>,
+    );
+    const vals = nums(series(b, p.code, w));
+    const { avg, min, max } = statsOf(vals);
+    let exceed = 0;
+    for (const d of allDays) {
+      const v = dayValue(b.data, b.derived, p.code, d);
+      if (v !== null && eventOn(b.settings, p, d, v, b.settings.primaryStandard)) exceed++;
+    }
+    return {
+      ...base,
+      title: p.shortName ?? p.name.replace(/^(Inlet|Outlet) /, ''),
+      unit: p.unit,
+      columns: [{ key: 'value', header: `Value (${p.unit})`, decimals: p.decimals }],
+      rows,
+      footer: [
+        foot('Average', avg, p.unit),
+        foot('Minimum', min, p.unit),
+        foot('Maximum', max, p.unit),
+        { label: 'Limit Reached / Exceeded', value: exceed, unit: '', days: true, exceeded: exceed > 0 },
+      ],
+      dataDays: vals.length,
+    };
+  }
+  if (o.kind === 'chemical') {
+    const i = b.settings.stock.find((x) => x.code === o.code);
+    if (!i) return null;
+    let cum = 0;
+    const rows = allDays.map((d) => {
+      const c = dayValue(b.data, b.derived, i.consumedCode, d);
+      if (c !== null) cum += c;
+      return {
+        date: d,
+        value: c,
+        cumulative: c === null ? null : cum,
+        received: dayValue(b.data, b.derived, i.receivedCode, d),
+        balance: b.derived.get(d)?.stock[i.code] ?? null,
+      } as Record<string, Cell>;
+    });
+    const vals = nums(series(b, i.consumedCode, w));
+    const { avg, min, max } = statsOf(vals);
+    const std = contractStandardOf(b, i.consumedCode, w);
+    return {
+      ...base,
+      title: i.name,
+      unit: i.unit,
+      columns: [
+        { key: 'value', header: `Consumed (${i.unit})`, decimals: 0 },
+        { key: 'cumulative', header: `Cumulative (${i.unit})`, decimals: 0 },
+        { key: 'received', header: `Received (${i.unit})`, decimals: 0 },
+        { key: 'balance', header: `Balance (${i.unit})`, decimals: 0 },
+      ],
+      rows,
+      footer: [
+        foot('Total Consumed', sumOf(vals), i.unit),
+        foot('Average', avg, i.unit),
+        foot('Minimum', min, i.unit),
+        foot('Maximum', max, i.unit),
+        foot('Total Received', sumOf(nums(series(b, i.receivedCode, w))), i.unit),
+        limitFoot(vals, std),
+      ],
+      dataDays: vals.length,
+    };
+  }
+  if (o.kind === 'staff') {
+    const c = b.settings.staff.find((x) => x.code === o.code);
+    if (!c) return null;
+    const rows = allDays.map(
+      (d) =>
+        ({
+          date: d,
+          total: valueAt(c.strengths, d) ?? null,
+          vacant: dayValue(b.data, b.derived, c.vacantCode, d),
+          leave: dayValue(b.data, b.derived, c.leaveCode, d),
+          absent: b.derived.get(d)?.absent[c.code] ?? null,
+        }) as Record<string, Cell>,
+    );
+    const avgCol = (fn: (d: string) => number | null) => {
+      const vs = allDays.map(fn).filter((v): v is number => v !== null);
+      return vs.length ? sumOf(vs) / vs.length : null;
+    };
+    const logged = allDays.filter((d) => b.data.days.has(d));
+    return {
+      ...base,
+      title: c.name,
+      unit: 'Nos',
+      columns: [
+        { key: 'total', header: 'Total', decimals: 0 },
+        { key: 'vacant', header: 'Vacant', decimals: 0 },
+        { key: 'leave', header: 'On-Leave', decimals: 0 },
+        { key: 'absent', header: 'Absent', decimals: 0 },
+      ],
+      rows,
+      footer: [
+        foot(
+          'Average Total',
+          avgCol((d) => valueAt(c.strengths, d) ?? null),
+          'Nos',
+        ),
+        foot(
+          'Average Vacant',
+          avgCol((d) => dayValue(b.data, b.derived, c.vacantCode, d)),
+          'Nos',
+        ),
+        foot(
+          'Average On-Leave',
+          avgCol((d) => dayValue(b.data, b.derived, c.leaveCode, d)),
+          'Nos',
+        ),
+        foot(
+          'Average Absent',
+          avgCol((d) => b.derived.get(d)?.absent[c.code] ?? null),
+          'Nos',
+        ),
+      ],
+      dataDays: logged.length,
+    };
+  }
+  if (o.kind === 'safety') {
+    const i = b.settings.safety.find((x) => x.code === o.code);
+    if (!i) return null;
+    const rows = allDays.map(
+      (d) => ({ date: d, value: dayValue(b.data, b.derived, i.availableCode, d) }) as Record<string, Cell>,
+    );
+    const vals = nums(series(b, i.availableCode, w));
+    const { avg, min, max } = statsOf(vals);
+    return {
+      ...base,
+      title: i.name,
+      unit: 'Nos',
+      columns: [{ key: 'value', header: 'Available (Nos)', decimals: 0 }],
+      rows,
+      footer: [
+        foot('Standard', valueAt(i.required, w.to) ?? null, 'Nos'),
+        foot('Average', avg, 'Nos'),
+        foot('Minimum', min, 'Nos'),
+        foot('Maximum', max, 'Nos'),
+      ],
+      dataDays: vals.length,
+    };
+  }
+  // expense
+  const expenseP = b.settings.params.find((p) => p.linkRole === 'expense');
+  if (!expenseP) return null;
+  const descP = b.settings.params.find((p) => p.linkRole === 'description');
+  let cum = 0;
+  const rows = allDays.map((d) => {
+    const v = dayValue(b.data, b.derived, expenseP.code, d);
+    if (v !== null) cum += v;
+    const desc = descP ? b.data.days.get(d)?.values[descP.code] : null;
+    return {
+      date: d,
+      value: v,
+      cumulative: v === null ? null : cum,
+      description: typeof desc === 'string' ? desc : null,
+    } as Record<string, Cell>;
+  });
+  const vals = nums(series(b, expenseP.code, w));
+  const { avg, min, max } = statsOf(vals);
+  return {
+    code: o.code,
+    kind: 'expense',
+    title: 'Local Site Expenses',
+    unit: '₹',
+    columns: [
+      { key: 'value', header: 'Amount (₹)', decimals: 0 },
+      { key: 'cumulative', header: 'Cumulative (₹)', decimals: 0 },
+      ...(descP ? [{ key: 'description', header: 'Description', decimals: 0 }] : []),
+    ],
+    rows,
+    footer: [
+      foot('Total', sumOf(vals), '₹'),
+      foot('Average', avg, '₹'),
+      foot('Minimum', min, '₹'),
+      foot('Maximum', max, '₹'),
+    ],
+    dataDays: vals.length,
+  };
+}
+
 // ------------------------------------------------------------------ plant-by-plant daily detail
 export const DETAIL_KINDS = ['treated', 'power', 'biogas', 'chemical', 'inlet', 'outlet'] as const;
 export type DetailKind = (typeof DETAIL_KINDS)[number];

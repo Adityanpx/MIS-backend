@@ -19,7 +19,14 @@ import {
   type DashboardLayout,
 } from '../../shared/schemas/dashboard';
 import { tablesToXlsx } from '../reports/table';
-import { analytics, analyticsDaily, DETAIL_KINDS, plantFull } from './overview.analytics';
+import {
+  analytics,
+  analyticsDaily,
+  DETAIL_KINDS,
+  plantDaily,
+  plantFull,
+  PLANT_DAILY_KINDS,
+} from './overview.analytics';
 import { overview } from './overview.service';
 import { portfolioTables } from './portfolio.export';
 import { portfolio, portfolioDefaultDate, PORTFOLIO_PERIODS } from './portfolio.service';
@@ -47,6 +54,34 @@ overviewRouter.get(
   asyncHandler(async (req, res) => {
     const q = parseQuery(req, plantAnalyticsQuery);
     ok(res, await plantFull(clientCtx(req), q.from, q.to, q.plant));
+  }),
+);
+const plantDailyQuery = z
+  .object({
+    from: isoDate,
+    to: isoDate,
+    plant: z.string().uuid().optional(),
+    kind: z.enum(PLANT_DAILY_KINDS),
+    code: z
+      .string()
+      .regex(/^[A-Za-z0-9_]+$/)
+      .max(64),
+  })
+  .strict();
+overviewRouter.get(
+  '/plant-analytics/daily',
+  asyncHandler(async (req, res) => {
+    const q = parseQuery(req, plantDailyQuery);
+    ok(
+      res,
+      await plantDaily(clientCtx(req), {
+        from: q.from,
+        to: q.to,
+        plantId: q.plant,
+        kind: q.kind,
+        code: q.code,
+      }),
+    );
   }),
 );
 
