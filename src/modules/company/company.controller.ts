@@ -57,7 +57,7 @@ export async function inviteUser(req: Request, res: Response) {
   try {
     const r = await withTenant(tenantTx(ctx), (tx) => users.inviteUser(tx, ctx.tenantId, body, clientActor(ctx), requestMeta(req)));
     sendInBackground([r.outboxId]);
-    created(res, r.user);
+    created(res, { ...r.user, inviteLink: r.inviteLink });
   } catch (err) {
     if (isUniqueViolation(err, 'users_email_uq')) throw conflict('EMAIL_IN_USE', 'This email address is already registered.');
     throw err;
@@ -86,9 +86,9 @@ export const enableUser = setStatus('enable');
 export async function resendInvite(req: Request, res: Response) {
   const ctx = clientCtx(req);
   const { id } = parseParams(req, idParam);
-  const outboxId = await withTenant(tenantTx(ctx), (tx) => users.resendInvite(tx, ctx.tenantId, id, clientActor(ctx), requestMeta(req)));
-  sendInBackground([outboxId]);
-  noContent(res);
+  const r = await withTenant(tenantTx(ctx), (tx) => users.resendInvite(tx, ctx.tenantId, id, clientActor(ctx), requestMeta(req)));
+  sendInBackground([r.outboxId]);
+  ok(res, { inviteLink: r.inviteLink });
 }
 export async function resetPassword(req: Request, res: Response) {
   const ctx = clientCtx(req);

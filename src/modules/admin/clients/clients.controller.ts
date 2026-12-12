@@ -77,12 +77,12 @@ export const enableUser = userStatus('enable');
 export async function resendInvite(req: Request, res: Response) {
   const { id, userId } = parseParams(req, userParams);
   const ctx = adminTx(req);
-  const outboxId = await withAdmin(ctx, async (tx) => {
+  const r = await withAdmin(ctx, async (tx) => {
     await svc.loadClient(tx, id);
     return users.resendInvite(tx, id, userId, adminActor(ctx.adminId, id), requestMeta(req));
   });
-  sendInBackground([outboxId]);
-  noContent(res);
+  sendInBackground([r.outboxId]);
+  ok(res, { inviteLink: r.inviteLink });
 }
 export async function resetPassword(req: Request, res: Response) {
   const { id, userId } = parseParams(req, userParams);
@@ -108,7 +108,7 @@ export async function inviteUser(req: Request, res: Response) {
       return users.inviteUser(tx, id, { ...body, isClientAdmin: true, plantRoles: [] }, adminActor(ctx.adminId, id), requestMeta(req));
     });
     sendInBackground([r.outboxId]);
-    created(res, r.user);
+    created(res, { ...r.user, inviteLink: r.inviteLink });
   } catch (err) {
     if (isUniqueViolation(err, 'users_email_uq')) throw conflict('EMAIL_IN_USE', 'This email address is already registered.');
     throw err;

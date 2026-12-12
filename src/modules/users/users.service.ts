@@ -5,7 +5,7 @@ import type { RequestMeta } from '../../lib/request-meta';
 import type { PlantRole } from '../../shared/enums';
 import { diff, writeAudit, type AuditActor } from '../audit/audit.service';
 import { revokeAllRefreshTokens } from '../auth/auth.repo';
-import { createUserToken, queueClientInviteEmail, queueClientResetEmail } from '../auth/user-tokens';
+import { clientInviteLink, createUserToken, queueClientInviteEmail, queueClientResetEmail } from '../auth/user-tokens';
 import { assertManagementUserLimits, assertPlantUserLimits } from '../domain/plan-limits';
 
 export interface PlantRoleInput {
@@ -109,14 +109,18 @@ export interface InviteInput {
   plantRoles: PlantRoleInput[];
 }
 
-/** CA-05: create an invited user (+ plant roles) and queue the invitation email. Catch EMAIL_IN_USE outside the tx. */
+/**
+ * CA-05: create an invited user (+ plant roles), queue the invitation email, and also hand back the raw invite
+ * link — the Client Admin can share it themselves (WhatsApp, SMS, etc.) whether or not the email is actually
+ * delivered (e.g. no email provider configured yet). Catch EMAIL_IN_USE outside the tx.
+ */
 export async function inviteUser(
   tx: Tx,
   tenantId: string,
   input: InviteInput,
   actor: AuditActor,
   meta: RequestMeta,
-): Promise<{ user: UserDto; outboxId: string | null }> {
+): Promise<{ user: UserDto; outboxId: string | null; inviteLink: string }> {
   const isManagement = !!input.isManagement;
   const roles = input.isClientAdmin || isManagement ? [] : input.plantRoles;
   assertNoDuplicatePlants(roles);
@@ -141,7 +145,7 @@ export async function inviteUser(
   const outboxId = await queueClientInviteEmail(tx, tenantId, input, raw, display_name);
   const user = await getUser(tx, tenantId, id);
   await writeAudit(tx, actor, { action: 'user.invite', entity: 'user', entityId: id, after: user }, meta);
-  return { user, outboxId };
+  return { user, outboxId, inviteLink: clientInviteLink(raw) };
 }
 
 /** First Client Admin of a new client: active immediately with the password set by the Super Admin. No token, no email. */
@@ -240,16 +244,17 @@ export async function setUserStatus(
   return getUser(tx, tenantId, userId);
 }
 
-/** CA-07: new invitation link (older links stop working). */
+/** CA-07: new invitation link (older links stop working); also returned directly for the Client Admin to share. */
 export async function resendInvite(
   tx: Tx, tenantId: string, userId: string, actor: AuditActor, meta: RequestMeta,
-): Promise<string | null> {
+): Promise<{ outboxId: string | null; inviteLink: string }> {
   const u = await lockUser(tx, tenantId, userId);
   if (u.status !== 'invited') throw conflict('USER_NOT_INVITED', 'This user has already accepted the invitation.');
   const raw = await createUserToken(tx, tenantId, userId, 'invite');
   const { display_name } = await one<{ display_name: string }>(tx, 'SELECT display_name FROM app.clients WHERE id = $1', [tenantId]);
   await writeAudit(tx, actor, { action: 'user.invite_resent', entity: 'user', entityId: userId }, meta);
-  return queueClientInviteEmail(tx, tenantId, u, raw, display_name);
+  const outboxId = await queueClientInviteEmail(tx, tenantId, u, raw, display_name);
+  return { outboxId, inviteLink: clientInviteLink(raw) };
 }
 
 /** CA-07: send a password-reset link to the user. */
