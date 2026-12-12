@@ -2,7 +2,7 @@ import { daysInclusive, maxDate, minDate, todayIST } from '../../lib/dates';
 import { badRequest } from '../../lib/errors';
 import type { ClientCtx } from '../../types/express';
 import { dayValue } from '../engine/core/derive';
-import { standardAt } from '../engine/core/effective';
+import { standardAt, valueAt } from '../engine/core/effective';
 import { eachDay } from '../engine/core/periods';
 import { eventOn } from '../engine/core/stats';
 import type { Bundle } from '../engine/core/mis';
@@ -43,7 +43,8 @@ function windowOf(b: Bundle, from: string, to: string): Win | null {
 }
 function checkRange(from: string, to: string) {
   if (from > to) throw badRequest('INVALID_RANGE', 'From date must be on or before the to date.');
-  if (daysInclusive(from, to) > 800) throw badRequest('INVALID_RANGE', 'The range is too long (800 days at most).');
+  if (daysInclusive(from, to) > 800)
+    throw badRequest('INVALID_RANGE', 'The range is too long (800 days at most).');
 }
 
 const sumOf = (xs: number[]) => xs.reduce((a, v) => a + v, 0);
@@ -61,13 +62,31 @@ const labParams = (b: Bundle, side: 'inlet' | 'outlet'): ParamDef[] =>
     .sort((a, c) => a.misOrder - c.misOrder || a.order - c.order)
     .slice(0, QUALITY_PARAMS);
 
-/** Total of a SUM parameter over the window (days without data add nothing). */
-function totalOf(b: Bundle, code: string, w: Win) {
-  const v = nums(series(b, code, w));
-  return { total: sumOf(v), days: v.length };
-}
 const limitText = (min: number | null | undefined, max: number | null | undefined) =>
   [min != null ? `≥ ${min}` : null, max != null ? `≤ ${max}` : null].filter(Boolean).join(' · ') || null;
+
+/** The contracted "standard quantity per day" billed against a parameter, on the window's last day. */
+function contractStandardOf(b: Bundle, code: string, w: Win): number | null {
+  const year = b.settings.contractYears.find((y) => w.to >= y.start && w.to <= y.end);
+  const c = year?.components.find((x) => x.paramCode === code);
+  return c ? (c.actualStdQtyPerDay ?? c.stdQtyPerDay) : null;
+}
+
+/** Day-level stats of a SUM parameter: its period total plus the daily Standard/Average/Minimum/Maximum/Limit-reached. */
+function sumStatOf(b: Bundle, code: string, w: Win) {
+  const vals = nums(series(b, code, w));
+  const standard = contractStandardOf(b, code, w);
+  const exceedDays = standard === null ? 0 : vals.filter((v) => v > standard).length;
+  return {
+    total: sumOf(vals),
+    dataDays: vals.length,
+    avg: vals.length ? sumOf(vals) / vals.length : null,
+    min: vals.length ? Math.min(...vals) : null,
+    max: vals.length ? Math.max(...vals) : null,
+    exceedDays,
+    standard,
+  };
+}
 
 function qualityOf(b: Bundle, p: ParamDef, w: Win) {
   const vals = nums(series(b, p.code, w));
@@ -78,10 +97,16 @@ function qualityOf(b: Bundle, p: ParamDef, w: Win) {
     if (v !== null && eventOn(b.settings, p, d, v, b.settings.primaryStandard)) exceed++;
   }
   return {
-    code: p.code, name: p.shortName ?? p.name.replace(/^(Inlet|Outlet) /, ''), unit: p.unit, decimals: p.decimals,
+    code: p.code,
+    name: p.shortName ?? p.name.replace(/^(Inlet|Outlet) /, ''),
+    unit: p.unit,
+    decimals: p.decimals,
     avg: vals.length ? sumOf(vals) / vals.length : null,
-    min: vals.length ? Math.min(...vals) : null, max: vals.length ? Math.max(...vals) : null,
-    readings: vals.length, exceedDays: exceed, limit: limitText(st?.min, st?.max),
+    min: vals.length ? Math.min(...vals) : null,
+    max: vals.length ? Math.max(...vals) : null,
+    readings: vals.length,
+    exceedDays: exceed,
+    limit: limitText(st?.min, st?.max),
   };
 }
 
@@ -90,29 +115,75 @@ export async function analytics(ctx: ClientCtx, from: string, to: string) {
   checkRange(from, to);
   const plants = (await listPlants(ctx)).filter((p) => p.setupStatus === 'live').slice(0, MAX_PLANTS);
   const items = await mapLimit(plants, CONCURRENCY, async (p) => {
-    const base = { plantId: p.id, code: p.code, name: p.name, type: p.type, capacityMld: p.capacityMld, city: p.city };
+    const base = {
+      plantId: p.id,
+      code: p.code,
+      name: p.name,
+      type: p.type,
+      capacityMld: p.capacityMld,
+      city: p.city,
+    };
     try {
       const b = await getBundle(ctx.tenantId, p.id);
       const w = windowOf(b, from, to);
       if (!w) return { ...base, hasData: false as const };
-      const inflow = hasParam(b, 'INFLOW') ? totalOf(b, 'INFLOW', w) : { total: 0, days: 0 };
-      const parts = POWER_CODES.filter((c) => hasParam(b, c)).map((c) => ({ code: c, ...totalOf(b, c, w) }));
+      const inflow = hasParam(b, 'INFLOW')
+        ? sumStatOf(b, 'INFLOW', w)
+        : { total: 0, dataDays: 0, avg: null, min: null, max: null, exceedDays: 0, standard: null };
+      const inflowStandard = inflow.standard ?? (p.capacityMld > 0 ? p.capacityMld : null);
+      const parts = POWER_CODES.filter((c) => hasParam(b, c)).map((c) => ({
+        code: c,
+        ...sumStatOf(b, c, w),
+      }));
+      const eb = parts.find((x) => x.code === 'EB_KWH');
+      const bge = parts.find((x) => x.code === 'BGE_KWH');
       const power = {
         total: sumOf(parts.map((x) => x.total)),
-        eb: parts.find((x) => x.code === 'EB_KWH')?.total ?? 0,
+        eb: eb?.total ?? 0,
         dg: parts.find((x) => x.code === 'DG_KWH')?.total ?? 0,
-        bge: parts.find((x) => x.code === 'BGE_KWH')?.total ?? 0,
+        bge: bge?.total ?? 0,
       };
-      const chems = chemicals(b).map((i) => ({
-        code: i.code, name: i.name, unit: i.unit,
-        consumed: sumOf(nums(series(b, i.consumedCode, w))), received: sumOf(nums(series(b, i.receivedCode, w))),
-        balance: b.derived.get(w.to)?.stock[i.code] ?? null,
-      }));
+      const ebStat = eb
+        ? { avg: eb.avg, min: eb.min, max: eb.max, exceedDays: eb.exceedDays, standard: eb.standard }
+        : null;
+      const bgeStat = bge
+        ? { avg: bge.avg, min: bge.min, max: bge.max, exceedDays: bge.exceedDays, standard: bge.standard }
+        : null;
+      const chems = chemicals(b).map((i) => {
+        const c = sumStatOf(b, i.consumedCode, w);
+        return {
+          code: i.code,
+          name: i.name,
+          unit: i.unit,
+          consumed: c.total,
+          received: sumOf(nums(series(b, i.receivedCode, w))),
+          balance: b.derived.get(w.to)?.stock[i.code] ?? null,
+          avg: c.avg,
+          min: c.min,
+          max: c.max,
+          exceedDays: c.exceedDays,
+          standard: c.standard,
+        };
+      });
       return {
-        ...base, hasData: true as const, window: w,
-        treated: { total: inflow.total, dataDays: inflow.days, avgPerDay: inflow.days ? inflow.total / inflow.days : null },
-        capacityUsedPct: p.capacityMld > 0 && inflow.days ? (inflow.total / inflow.days / p.capacityMld) * 100 : null,
-        power, powerKwhPerM3: inflow.total > 0 ? power.total / (inflow.total * 1000) : null,
+        ...base,
+        hasData: true as const,
+        window: w,
+        treated: {
+          total: inflow.total,
+          dataDays: inflow.dataDays,
+          avgPerDay: inflow.avg,
+          min: inflow.min,
+          max: inflow.max,
+          exceedDays: inflow.exceedDays,
+          standard: inflowStandard,
+        },
+        capacityUsedPct:
+          p.capacityMld > 0 && inflow.dataDays ? ((inflow.avg ?? 0) / p.capacityMld) * 100 : null,
+        power,
+        powerKwhPerM3: inflow.total > 0 ? power.total / (inflow.total * 1000) : null,
+        ebStat,
+        bgeStat,
         chemicals: chems,
         inlet: labParams(b, 'inlet').map((x) => qualityOf(b, x, w)),
         outlet: labParams(b, 'outlet').map((x) => qualityOf(b, x, w)),
@@ -124,15 +195,289 @@ export async function analytics(ctx: ClientCtx, from: string, to: string) {
   return { from, to, generatedAt: new Date().toISOString(), plants: items };
 }
 
+// ------------------------------------------------------------------ plant-user full overview (single plant, all groups)
+/**
+ * The plant-operator Overview: one plant's complete picture for the period, grouped exactly like the
+ * on-site dashboard — Key Monitoring, Quality Control, Chemicals & Consumables, Staff, Safety, Local
+ * Expenses. Every figure carries its own period Standard / Average / Minimum / Maximum / Limit-reached.
+ * This is separate from `analytics()` (the Client Admin portfolio view) and never changes its shape.
+ */
+const KEY_CODES = ['INFLOW', 'EB_KWH', 'DG_KWH', 'BGE_KWH'];
+
+export interface PlantStatCard {
+  code: string;
+  name: string;
+  unit: string;
+  decimals: number;
+  value: number | null;
+  total: number | null;
+  standard: number | null;
+  avg: number | null;
+  min: number | null;
+  max: number | null;
+  exceedDays: number;
+  received?: number;
+  balance?: number | null;
+}
+export interface PlantStaffRow {
+  code: string;
+  name: string;
+  total: number | null;
+  vacant: number | null;
+  present: number | null;
+  leave: number | null;
+  absent: number | null;
+}
+export interface PlantSafetyRow {
+  code: string;
+  name: string;
+  unit: string;
+  available: number | null;
+  standard: number | null;
+  avg: number | null;
+  min: number | null;
+  max: number | null;
+}
+export interface PlantExpenses {
+  amount: number | null;
+  total: number;
+  description: string | null;
+  standard: number | null;
+  avg: number | null;
+  min: number | null;
+  max: number | null;
+}
+export interface PlantGroups {
+  key: PlantStatCard[];
+  inlet: PlantStatCard[];
+  outlet: PlantStatCard[];
+  chemicals: PlantStatCard[];
+  staff: PlantStaffRow[];
+  safety: PlantSafetyRow[];
+  expenses: PlantExpenses | null;
+}
+
+const paramDef = (b: Bundle, code: string) => b.settings.params.find((p) => p.code === code);
+const statsOf = (vals: number[]) => ({
+  avg: vals.length ? sumOf(vals) / vals.length : null,
+  min: vals.length ? Math.min(...vals) : null,
+  max: vals.length ? Math.max(...vals) : null,
+});
+
+/** A SUM/snapshot card: value = representative daily figure (period average), plus total and the breakdown. */
+function statCard(
+  b: Bundle,
+  w: Win,
+  code: string,
+  name: string,
+  unit: string,
+  decimals: number,
+  standard: number | null,
+): PlantStatCard {
+  const vals = nums(series(b, code, w));
+  const { avg, min, max } = statsOf(vals);
+  return {
+    code,
+    name,
+    unit,
+    decimals,
+    value: avg,
+    total: sumOf(vals),
+    standard,
+    avg,
+    min,
+    max,
+    exceedDays: standard === null ? 0 : vals.filter((v) => v > standard).length,
+  };
+}
+
+/** All lab parameters of a side (not capped), in MIS order — the plant-user page shows every one. */
+const allLabParams = (b: Bundle, side: 'inlet' | 'outlet'): ParamDef[] =>
+  b.settings.params
+    .filter((p) => p.group === `lab_${side}` && p.aggregation === 'avg')
+    .sort((a, c) => a.misOrder - c.misOrder || a.order - c.order);
+
+function qualityCard(b: Bundle, p: ParamDef, w: Win): PlantStatCard {
+  const vals = nums(series(b, p.code, w));
+  const st = standardAt(p, w.to, b.settings.primaryStandard);
+  let exceed = 0;
+  for (const d of eachDay(w)) {
+    const v = dayValue(b.data, b.derived, p.code, d);
+    if (v !== null && eventOn(b.settings, p, d, v, b.settings.primaryStandard)) exceed++;
+  }
+  const { avg, min, max } = statsOf(vals);
+  return {
+    code: p.code,
+    name: p.shortName ?? p.name.replace(/^(Inlet|Outlet) /, ''),
+    unit: p.unit,
+    decimals: p.decimals,
+    value: avg,
+    total: sumOf(vals),
+    standard: st?.max ?? st?.min ?? null,
+    avg,
+    min,
+    max,
+    exceedDays: exceed,
+  };
+}
+
+function plantGroups(b: Bundle, w: Win, capacityMld: number): PlantGroups {
+  const key = KEY_CODES.filter((c) => hasParam(b, c)).map((c) => {
+    const p = paramDef(b, c)!;
+    let std = contractStandardOf(b, c, w);
+    if (c === 'INFLOW' && std === null && capacityMld > 0) std = capacityMld;
+    return statCard(b, w, c, p.shortName ?? p.name, p.unit, p.decimals, std);
+  });
+
+  const chemicals = b.settings.stock
+    .filter((i) => i.active)
+    .map((i) => {
+      const card = statCard(
+        b,
+        w,
+        i.consumedCode,
+        i.name,
+        i.unit,
+        0,
+        contractStandardOf(b, i.consumedCode, w),
+      );
+      return {
+        ...card,
+        code: i.code,
+        received: sumOf(nums(series(b, i.receivedCode, w))),
+        balance: b.derived.get(w.to)?.stock[i.code] ?? null,
+      };
+    });
+
+  const days = [...eachDay(w)].filter((x) => b.data.days.has(x));
+  const avgOver = (fn: (x: string) => number | null) => {
+    const vs = days.map(fn).filter((v): v is number => v !== null);
+    return vs.length ? sumOf(vs) / vs.length : null;
+  };
+  const staff: PlantStaffRow[] = b.settings.staff.map((c) => ({
+    code: c.code,
+    name: c.name,
+    total: days.length ? avgOver((x) => valueAt(c.strengths, x) ?? 0) : (valueAt(c.strengths, w.to) ?? 0),
+    vacant: avgOver((x) => dayValue(b.data, b.derived, c.vacantCode, x)),
+    present: avgOver((x) => dayValue(b.data, b.derived, c.presentCode, x)),
+    leave: avgOver((x) => dayValue(b.data, b.derived, c.leaveCode, x)),
+    absent: avgOver((x) => b.derived.get(x)?.absent[c.code] ?? null),
+  }));
+
+  const safety: PlantSafetyRow[] = b.settings.safety.map((i) => {
+    const vals = nums(series(b, i.availableCode, w));
+    const { avg, min, max } = statsOf(vals);
+    return {
+      code: i.code,
+      name: i.name,
+      unit: 'Nos',
+      available: avg,
+      standard: valueAt(i.required, w.to) ?? null,
+      avg,
+      min,
+      max,
+    };
+  });
+
+  const expenseP = b.settings.params.find((p) => p.linkRole === 'expense');
+  const descP = b.settings.params.find((p) => p.linkRole === 'description');
+  let expenses: PlantExpenses | null = null;
+  if (expenseP) {
+    const vals = nums(series(b, expenseP.code, w));
+    let description: string | null = null;
+    if (descP) {
+      for (const d of [...eachDay(w)].reverse()) {
+        const v = b.data.days.get(d)?.values[descP.code];
+        if (typeof v === 'string' && v) {
+          description = v;
+          break;
+        }
+      }
+    }
+    const { avg, min, max } = statsOf(vals);
+    expenses = {
+      amount: avg,
+      total: sumOf(vals),
+      description,
+      standard: b.settings.cash.alertLimit,
+      avg,
+      min,
+      max,
+    };
+  }
+
+  return {
+    key,
+    inlet: allLabParams(b, 'inlet').map((p) => qualityCard(b, p, w)),
+    outlet: allLabParams(b, 'outlet').map((p) => qualityCard(b, p, w)),
+    chemicals,
+    staff,
+    safety,
+    expenses,
+  };
+}
+
+/** GET /overview/plant-analytics — one plant's full grouped overview for the plant-operator roles. */
+export async function plantFull(ctx: ClientCtx, from: string, to: string, plantId?: string) {
+  checkRange(from, to);
+  const live = (await listPlants(ctx)).filter((p) => p.setupStatus === 'live').slice(0, MAX_PLANTS);
+  const options = live.map((p) => ({ plantId: p.id, code: p.code, name: p.name, type: p.type }));
+  const plant = (plantId ? live.find((p) => p.id === plantId) : undefined) ?? live[0];
+  if (!plant) {
+    return { from, to, generatedAt: new Date().toISOString(), plants: options, plant: null, groups: null };
+  }
+  const head = {
+    plantId: plant.id,
+    code: plant.code,
+    name: plant.name,
+    type: plant.type,
+    capacityMld: plant.capacityMld,
+    city: plant.city,
+  };
+  try {
+    const b = await getBundle(ctx.tenantId, plant.id);
+    const w = windowOf(b, from, to);
+    return {
+      from,
+      to,
+      generatedAt: new Date().toISOString(),
+      plants: options,
+      plant: head,
+      window: w,
+      groups: w ? plantGroups(b, w, plant.capacityMld) : null,
+    };
+  } catch {
+    return { from, to, generatedAt: new Date().toISOString(), plants: options, plant: head, groups: null };
+  }
+}
+
 // ------------------------------------------------------------------ plant-by-plant daily detail
 export const DETAIL_KINDS = ['treated', 'power', 'biogas', 'chemical', 'inlet', 'outlet'] as const;
 export type DetailKind = (typeof DETAIL_KINDS)[number];
 type Cell = string | number | null;
-interface Col { key: string; header: string; std?: string | null; decimals?: number }
-interface DetailTable { key: string; title: string; columns: Col[]; rows: Array<Record<string, Cell>>; footer: Array<Record<string, Cell>> }
+interface Col {
+  key: string;
+  header: string;
+  std?: string | null;
+  decimals?: number;
+}
+interface DetailTable {
+  key: string;
+  title: string;
+  columns: Col[];
+  rows: Array<Record<string, Cell>>;
+  footer: Array<Record<string, Cell>>;
+}
 
-const stat = (name: string, cols: string[], vals: Record<string, number[]>, fn: (x: number[]) => Cell): Record<string, Cell> =>
-  ({ date: name, ...Object.fromEntries(cols.map((c) => [c, vals[c]?.length ? fn(vals[c]!) : null])) });
+const stat = (
+  name: string,
+  cols: string[],
+  vals: Record<string, number[]>,
+  fn: (x: number[]) => Cell,
+): Record<string, Cell> => ({
+  date: name,
+  ...Object.fromEntries(cols.map((c) => [c, vals[c]?.length ? fn(vals[c]!) : null])),
+});
 const statFooter = (cols: string[], vals: Record<string, number[]>, sum = true) => [
   ...(sum ? [stat('Total', cols, vals, sumOf)] : []),
   stat('Average', cols, vals, (x) => sumOf(x) / x.length),
@@ -142,8 +487,16 @@ const statFooter = (cols: string[], vals: Record<string, number[]>, sum = true) 
 ];
 
 /** One table of dates × SUM parameters (value per day, no running total). */
-function sumTable(b: Bundle, w: Win, key: string, title: string, cols: Array<{ key: string; header: string; codes: string[] }>): DetailTable | null {
-  const usable = cols.map((c) => ({ ...c, codes: c.codes.filter((x) => hasParam(b, x)) })).filter((c) => c.codes.length);
+function sumTable(
+  b: Bundle,
+  w: Win,
+  key: string,
+  title: string,
+  cols: Array<{ key: string; header: string; codes: string[] }>,
+): DetailTable | null {
+  const usable = cols
+    .map((c) => ({ ...c, codes: c.codes.filter((x) => hasParam(b, x)) }))
+    .filter((c) => c.codes.length);
   if (!usable.length) return null;
   const vals: Record<string, number[]> = Object.fromEntries(usable.map((c) => [c.key, []]));
   const rows = [...eachDay(w)].map((d) => {
@@ -155,7 +508,16 @@ function sumTable(b: Bundle, w: Win, key: string, title: string, cols: Array<{ k
     }
     return row;
   });
-  return { key, title, columns: [{ key: 'date', header: 'Date' }, ...usable.map((c) => ({ key: c.key, header: c.header }))], rows, footer: statFooter(usable.map((c) => c.key), vals) };
+  return {
+    key,
+    title,
+    columns: [{ key: 'date', header: 'Date' }, ...usable.map((c) => ({ key: c.key, header: c.header }))],
+    rows,
+    footer: statFooter(
+      usable.map((c) => c.key),
+      vals,
+    ),
+  };
 }
 
 function chemTable(b: Bundle, w: Win, i: ReturnType<typeof chemicals>[number]): DetailTable {
@@ -166,14 +528,25 @@ function chemTable(b: Bundle, w: Win, i: ReturnType<typeof chemicals>[number]): 
     const r = dayValue(b.data, b.derived, i.receivedCode, d);
     if (c !== null) used.push(c);
     received += r ?? 0;
-    return { date: d, consumed: c, received: r ?? 0, balance: b.derived.get(d)?.stock[i.code] ?? null } as Record<string, Cell>;
+    return {
+      date: d,
+      consumed: c,
+      received: r ?? 0,
+      balance: b.derived.get(d)?.stock[i.code] ?? null,
+    } as Record<string, Cell>;
   });
   const last = rows.at(-1)?.balance ?? null;
   const cols = ['consumed'];
   const vals = { consumed: used };
   return {
-    key: `chemical:${i.code}`, title: `${i.name} (${i.unit})`,
-    columns: [{ key: 'date', header: 'Date' }, { key: 'consumed', header: `Consumed (${i.unit})` }, { key: 'received', header: `Received (${i.unit})` }, { key: 'balance', header: `Balance (${i.unit})` }],
+    key: `chemical:${i.code}`,
+    title: `${i.name} (${i.unit})`,
+    columns: [
+      { key: 'date', header: 'Date' },
+      { key: 'consumed', header: `Consumed (${i.unit})` },
+      { key: 'received', header: `Received (${i.unit})` },
+      { key: 'balance', header: `Balance (${i.unit})` },
+    ],
     rows,
     footer: [
       { date: 'Total consumed', consumed: sumOf(used), received: null, balance: null },
@@ -206,21 +579,35 @@ function qualityTable(b: Bundle, w: Win, side: 'inlet' | 'outlet'): DetailTable 
     stat('Average', codes, vals, (x) => sumOf(x) / x.length),
     stat('Minimum', codes, vals, (x) => Math.min(...x)),
     stat('Maximum', codes, vals, (x) => Math.max(...x)),
-    { date: 'Limit-exceeded days', ...Object.fromEntries(ps.map((p) => [p.code, `${exceed[p.code]} / ${vals[p.code]!.length}`])) },
+    {
+      date: 'Limit-exceeded days',
+      ...Object.fromEntries(ps.map((p) => [p.code, `${exceed[p.code]} / ${vals[p.code]!.length}`])),
+    },
   ];
   return {
-    key: side, title: side === 'inlet' ? 'Inlet quality parameters' : 'Outlet quality parameters',
-    columns: [{ key: 'date', header: 'Date' }, ...ps.map((p) => ({
-      key: p.code, header: `${p.shortName ?? p.name.replace(/^(Inlet|Outlet) /, '')} (${p.unit})`,
-      std: limitText(standardAt(p, w.to, b.settings.primaryStandard)?.min, standardAt(p, w.to, b.settings.primaryStandard)?.max), decimals: Math.max(p.decimals, 1),
-    }))],
-    rows, footer,
+    key: side,
+    title: side === 'inlet' ? 'Inlet quality parameters' : 'Outlet quality parameters',
+    columns: [
+      { key: 'date', header: 'Date' },
+      ...ps.map((p) => ({
+        key: p.code,
+        header: `${p.shortName ?? p.name.replace(/^(Inlet|Outlet) /, '')} (${p.unit})`,
+        std: limitText(
+          standardAt(p, w.to, b.settings.primaryStandard)?.min,
+          standardAt(p, w.to, b.settings.primaryStandard)?.max,
+        ),
+        decimals: Math.max(p.decimals, 1),
+      })),
+    ],
+    rows,
+    footer,
   };
 }
 
 /** GET /overview/analytics/daily — the daily tables behind a card, one block per plant. */
 export async function analyticsDaily(
-  ctx: ClientCtx, o: { from: string; to: string; kinds: DetailKind[]; chem?: string; plantIds?: string[] },
+  ctx: ClientCtx,
+  o: { from: string; to: string; kinds: DetailKind[]; chem?: string; plantIds?: string[] },
 ) {
   checkRange(o.from, o.to);
   const all = (await listPlants(ctx)).filter((p) => p.setupStatus === 'live').slice(0, MAX_PLANTS);
@@ -234,13 +621,19 @@ export async function analyticsDaily(
       const tables: DetailTable[] = [];
       for (const k of o.kinds) {
         if (k === 'treated') {
-          const t = sumTable(b, w, 'treated', 'Treated volume', [{ key: 'v', header: 'Treated volume (MLD)', codes: ['INFLOW'] }]);
+          const t = sumTable(b, w, 'treated', 'Treated volume', [
+            { key: 'v', header: 'Treated volume (MLD)', codes: ['INFLOW'] },
+          ]);
           if (t) tables.push(t);
         } else if (k === 'power') {
-          const t = sumTable(b, w, 'power', 'Total Board Electricity Consumed', [{ key: 'eb', header: 'Board electricity (kWh)', codes: ['EB_KWH'] }]);
+          const t = sumTable(b, w, 'power', 'Total Board Electricity Consumed', [
+            { key: 'eb', header: 'Board electricity (kWh)', codes: ['EB_KWH'] },
+          ]);
           if (t) tables.push(t);
         } else if (k === 'biogas') {
-          const t = sumTable(b, w, 'biogas', 'Total Biogas Power Generated', [{ key: 'bge', header: 'Biogas power (kWh)', codes: ['BGE_KWH'] }]);
+          const t = sumTable(b, w, 'biogas', 'Total Biogas Power Generated', [
+            { key: 'bge', header: 'Biogas power (kWh)', codes: ['BGE_KWH'] },
+          ]);
           if (t) tables.push(t);
         } else if (k === 'chemical') {
           for (const i of chemicals(b)) if (!o.chem || i.code === o.chem) tables.push(chemTable(b, w, i));
@@ -256,4 +649,3 @@ export async function analyticsDaily(
   });
   return { from: o.from, to: o.to, plants: blocks };
 }
-
