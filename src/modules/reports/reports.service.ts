@@ -148,21 +148,73 @@ export function custom(
   };
 }
 
-/** RPT-07: daily values with the standard / band and event days marked, in the chosen standard (v1.1). */
-export function trend(b: Bundle, code: string, from?: string, to?: string, standard?: StandardKind): ReportTable {
-  const p = param(b, code);
+/**
+ * RPT-07: one or more parameters, each day by day against the chosen standard (v1.2). Every parameter
+ * gets its own Standard / Actual / Variance columns (never a separate column per standard — picking
+ * Bidding or Execution only changes what the Standard column and the variance are computed against).
+ * Min/Max and the day-by-day event flag are not table columns: they roll up into the bold footer row
+ * and `meta.params` instead, for the summary cards above the chart.
+ */
+export function trend(b: Bundle, codes: string[], from?: string, to?: string, standard?: StandardKind): ReportTable {
+  if (codes.length < 1) throw badRequest('INVALID_PARAMS', 'Choose at least one parameter.');
+  const ps = codes.map((c) => param(b, c));
   const r = range(b, from, to);
   const kind = standard ?? b.settings.primaryStandard;
+  const values = new Map(ps.map((p) => [p.code, [] as number[]]));
+  const eventCounts = new Map(ps.map((p) => [p.code, 0]));
+  const latestStd = new Map<string, number | null>(ps.map((p) => [p.code, null]));
   const rows = [...eachDay(r)].map((d) => {
-    const v = dayValue(b.data, b.derived, p.code, d);
-    const st = standardAt(p, d, kind);
-    return { date: d, value: v, std: dailyStd(b.settings, p, d, kind), min: st?.min ?? null, max: st?.max ?? null,
-      event: v !== null && eventOn(b.settings, p, d, v, kind) ? 'YES' : '' };
+    const row: Record<string, string | number | null> = { date: d };
+    for (const p of ps) {
+      const v = dayValue(b.data, b.derived, p.code, d);
+      const std = dailyStd(b.settings, p, d, kind);
+      if (v !== null) values.get(p.code)!.push(v);
+      if (std !== null) latestStd.set(p.code, std);
+      if (v !== null && eventOn(b.settings, p, d, v, kind)) eventCounts.set(p.code, eventCounts.get(p.code)! + 1);
+      row[`${p.code}_std`] = std;
+      row[`${p.code}_value`] = v;
+      row[`${p.code}_variance`] = v !== null && std !== null ? v - std : null;
+    }
+    return row;
   });
-  return { title: `Trend: ${p.name}`, subtitle: `${r.from} to ${r.to} · ${STANDARD_SUBTITLE[kind]}`,
-    columns: [{ key: 'date', header: 'Date' }, { key: 'value', header: `${p.name} (${p.unit})`, numFmt: NUM2 },
-      { key: 'std', header: 'Standard', numFmt: NUM2 }, { key: 'min', header: 'Min' }, { key: 'max', header: 'Max' }, { key: 'event', header: 'Event' }],
-    rows };
+  const perParam = (fn: (vals: number[]) => number | null) =>
+    Object.fromEntries(ps.map((p) => [`${p.code}_value`, fn(values.get(p.code)!)]));
+  const footer = [
+    { date: 'Standard Per Day (MLD)', ...Object.fromEntries(ps.map((p) => [`${p.code}_std`, latestStd.get(p.code) ?? null])) },
+    { date: 'Average Per Day (MLD)', ...perParam((x) => (x.length ? x.reduce((a, v) => a + v, 0) / x.length : null)) },
+    { date: 'Minimum Per Day (MLD)', ...perParam((x) => (x.length ? Math.min(...x) : null)) },
+    { date: 'Maximum Per Day (MLD)', ...perParam((x) => (x.length ? Math.max(...x) : null)) },
+    { date: 'Limit Exceed Events (Days)', ...Object.fromEntries(ps.map((p) => [`${p.code}_value`, eventCounts.get(p.code) ?? 0])) },
+  ];
+  const meta = {
+    standard: kind,
+    params: ps.map((p) => {
+      const vals = values.get(p.code)!;
+      return {
+        code: p.code,
+        name: p.name,
+        unit: p.unit,
+        standardPerDay: latestStd.get(p.code) ?? null,
+        averagePerDay: vals.length ? vals.reduce((a, v) => a + v, 0) / vals.length : null,
+        minimumPerDay: vals.length ? Math.min(...vals) : null,
+        maximumPerDay: vals.length ? Math.max(...vals) : null,
+        limitExceedEvents: eventCounts.get(p.code) ?? 0,
+      };
+    }),
+  };
+  return {
+    title: `Trend: ${ps.map((p) => p.name).join(', ')}`,
+    subtitle: `${r.from} to ${r.to} · ${STANDARD_SUBTITLE[kind]}`,
+    columns: [
+      { key: 'date', header: 'Date' },
+      ...ps.flatMap((p) => [
+        { key: `${p.code}_std`, header: `Standard ${p.name} (${p.unit})`, numFmt: NUM2 },
+        { key: `${p.code}_value`, header: `Actual ${p.name} (${p.unit})`, numFmt: NUM2 },
+        { key: `${p.code}_variance`, header: `Variance ${p.name} (${p.unit})`, numFmt: NUM2 },
+      ]),
+    ],
+    rows, footer, meta,
+  };
 }
 
 /** RPT-08/09: stock ledger + days of stock left. */

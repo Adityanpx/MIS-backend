@@ -90,8 +90,9 @@ viewsRouter.get('/reports/custom', ...gate, asyncHandler(async (req, res) => {
   await send(res, req, rpt.custom(await getBundle(clientCtx(req).tenantId, P(req).id), q.from, q.to, q.params, q.standard));
 }));
 viewsRouter.get('/reports/trend', ...gate, asyncHandler(async (req, res) => {
-  const q = parseQuery(req, rangeQ.extend({ param: z.string().regex(/^[A-Z0-9_]+$/), standard: standardQ }));
-  await send(res, req, rpt.trend(await getBundle(clientCtx(req).tenantId, P(req).id), q.param, q.from, q.to, q.standard));
+  const q = parseQuery(req, rangeQ.extend({ params: codes, standard: standardQ }));
+  if (q.params.length < 1 || q.params.length > 4) throw badRequest('INVALID_PARAMS', 'Choose 1 to 4 parameters.');
+  await send(res, req, rpt.trend(await getBundle(clientCtx(req).tenantId, P(req).id), q.params, q.from, q.to, q.standard));
 }));
 viewsRouter.get('/reports/stock-ledger', ...gate, asyncHandler(async (req, res) => {
   const q = parseQuery(req, rangeQ.extend({ item: z.string().regex(/^[A-Z0-9_]+$/) }));
