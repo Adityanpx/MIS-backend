@@ -6,7 +6,7 @@ import type { ClientCtx, PlantCtx } from '../../types/express';
 import { standardAt } from '../engine/core/effective';
 import { dayValue } from '../engine/core/derive';
 import { eachDay } from '../engine/core/periods';
-import { dailyStd, eventOn } from '../engine/core/stats';
+import { dailyStd, eventOn, flagFor } from '../engine/core/stats';
 import type { Bundle } from '../engine/core/mis';
 import { computeMetrics, downtimeHoursInPeriod, openAsOf } from '../engine/core/maintenance';
 import type { ParamDef } from '../engine/core/types';
@@ -175,9 +175,12 @@ export function trend(b: Bundle, codes: string[], from?: string, to?: string, st
       if (v !== null) values.get(p.code)!.push(v);
       if (std !== null) latestStd.set(p.code, std);
       if (v !== null && eventOn(b.settings, p, d, v, kind)) eventCounts.set(p.code, eventCounts.get(p.code)! + 1);
+      const variance = v !== null && std !== null ? v - std : null;
       row[`${p.code}_std`] = std;
       row[`${p.code}_value`] = v;
-      row[`${p.code}_variance`] = v !== null && std !== null ? v - std : null;
+      row[`${p.code}_variance`] = variance;
+      // Not a table column, just a hint the client uses to colour the Variance cell (MIS-report style).
+      row[`${p.code}_varFlag`] = flagFor(p.direction, variance);
     }
     return row;
   });
