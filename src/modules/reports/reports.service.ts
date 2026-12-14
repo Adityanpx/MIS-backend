@@ -13,10 +13,14 @@ import type { ParamDef } from '../engine/core/types';
 import type { StandardKind } from '../../shared/enums';
 import { NUM0, NUM2, type ReportTable } from './table';
 
-/** Named in a report's subtitle so an exported file says which standard it was judged against. */
+/**
+ * Named in a report's subtitle so an exported file says which standard it was judged against.
+ * User-facing text only ever says "execution standard", never "actual standard" — the `actual` key
+ * underneath is just the stored StandardKind and is never shown.
+ */
 const STANDARD_SUBTITLE: Record<StandardKind, string> = {
   bidding: 'bidding standard',
-  actual: 'actual standard',
+  actual: 'execution standard',
 };
 
 /**
