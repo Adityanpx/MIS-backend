@@ -264,7 +264,7 @@ const statsOf = (vals: number[]) => ({
   max: vals.length ? Math.max(...vals) : null,
 });
 
-/** A SUM/snapshot card: value = representative daily figure (period average), plus total and the breakdown. */
+/** A SUM card: value = period total (not the average, which already has its own stat box), plus the breakdown. */
 function statCard(
   b: Bundle,
   w: Win,
@@ -276,13 +276,14 @@ function statCard(
 ): PlantStatCard {
   const vals = nums(series(b, code, w));
   const { avg, min, max } = statsOf(vals);
+  const total = sumOf(vals);
   return {
     code,
     name,
     unit,
     decimals,
-    value: avg,
-    total: sumOf(vals),
+    value: total,
+    total,
     standard,
     avg,
     min,
