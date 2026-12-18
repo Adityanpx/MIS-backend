@@ -70,6 +70,13 @@ omBillingRouter.get('/summary', accountState('read'), h(async (req, res) => {
   ok(res, await svc.getSummary(ctx, q));
 }));
 
+// ── Plant-wise detail: ledger, bill register, payment register, outstanding bills, per plant ──
+omBillingRouter.get('/detail', accountState('read'), h(async (req, res) => {
+  const ctx = clientCtx(req);
+  const q = parseQuery(req, om.omSummaryQuery);
+  ok(res, await svc.getDetail(ctx, q));
+}));
+
 // ── Ledger ──
 omBillingRouter.get('/ledger', accountState('read'), h(async (req, res) => {
   const ctx = clientCtx(req);

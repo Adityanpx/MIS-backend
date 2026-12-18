@@ -1,12 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import type { z } from 'zod';
-import { exec, many, maybeOne, one } from '../../db/sql';
-import { withTenant, type Tx } from '../../db/tenant';
+import { many, maybeOne, one } from '../../db/sql';
+import { withTenant } from '../../db/tenant';
 import { tenantTx } from '../../lib/context';
 import { notFound } from '../../lib/errors';
 import type { RequestMeta } from '../../lib/request-meta';
 import type { ClientCtx } from '../../types/express';
 import { clientActor, diff, writeAudit } from '../audit/audit.service';
+import { todayIST } from '../../lib/dates';
+import { computePlant, emptyAging, type CalcBill, type CalcPayment, type PlantBillingResult, type PlantTotals } from './om-billing.calc';
 import { DEFAULT_DUE_DAYS, type omBillCreateBody, type omBillPatchBody, type omPaymentCreateBody, type omPaymentPatchBody } from '../../shared/schemas/om-billing';
 
 type Ctx = ClientCtx;
@@ -239,234 +241,206 @@ export async function patchPayment(ctx: Ctx, id: string, patch: z.infer<typeof o
   });
 }
 
-/* ------------------------------------------------------------------ summary / aging */
+/* ------------------------------------------------------------------ summary / plant-wise detail */
 
 export interface OmSummaryResult {
+  /** The date aging is measured at (the period end, or today when no period is given). */
+  asOf: string;
+  from: string | null;
+  /** Distinct GST rates (percent) of the bills counted, e.g. [18]. */
+  gstRates: number[];
   /** Selected period card */
   selectedPeriod: {
-    openingBalance: number;
-    billed: number;        // total_amount − penalty for each bill in the period
+    totalBilled: number;
+    gstAmount: number;
+    certified: number;
+    afterDeduction: number;
     received: number;
+    openingBalance: number;
     closingBalance: number;
+    billCount: number;
+    receiptCount: number;
   };
   /** Up-to-date card */
   upToDate: {
+    from: string | null;
     totalBilled: number;
-    totalPenalty: number;
-    totalReceived: number;
+    gstAmount: number;
+    received: number;
+    afterDeduction: number;
     balanceBeforeRefundable: number;
     sdHeld: number;
     withholdHeld: number;
     balanceIncludingRefundable: number;
+    billCount: number;
+    receiptCount: number;
   };
-  /** 8 aging blocks */
-  aging: {
-    due: number;
-    notDue: number;
-    notSubmitted: number;
-    overdue_0_90: number;
-    overdue_91_180: number;
-    overdue_181_270: number;
-    overdue_271_365: number;
-    overdue_beyond_365: number;
-  };
-  /** Plant-wise breakdown (only for Client Admin) */
-  plantBreakdown: Array<{
-    plantId: string;
-    plantName: string;
-    plantCode: string;
-    totalBilled: number;
-    totalReceived: number;
-    balance: number;
-    due: number;
-    overdue: number;
-  }>;
+  /** 8 aging blocks: the sum of the plants' own figures. */
+  aging: PlantTotals['aging'];
 }
 
-export async function getSummary(
-  ctx: Ctx,
-  q: { plantId?: string; from?: string; to?: string },
-): Promise<OmSummaryResult> {
+export interface OmPlantBilling extends PlantBillingResult {
+  plantId: string;
+  plantName: string;
+  plantCode: string;
+  plantType: string;
+  capacityMld: number;
+}
+
+export interface OmDetailResult {
+  asOf: string;
+  from: string | null;
+  plants: OmPlantBilling[];
+}
+
+interface BillingQuery {
+  plantId?: string;
+  plantIds?: string[];
+  from?: string;
+  to?: string;
+}
+
+const toNum = (v: unknown) => (v === null || v === undefined ? 0 : Number(v));
+const toDay = (v: unknown) => String(v).slice(0, 10);
+const toText = (v: unknown) => (v === null || v === undefined ? null : String(v));
+
+/** Every selected plant's figures, worked out one plant at a time with the client's rules (om-billing.calc.ts). */
+async function loadPlants(ctx: Ctx, q: BillingQuery): Promise<OmDetailResult> {
   return withTenant(T(ctx), async (tx) => {
-    // Determine which plants this user can see
-    let plantFilter = '';
-    const baseParams: unknown[] = [ctx.tenantId];
-    let idx = 2;
-    if (q.plantId) {
-      plantFilter = ` AND plant_id = $${idx++}`;
-      baseParams.push(q.plantId);
-    } else if (!ctx.isClientAdmin && !ctx.isManagement) {
+    const asOf = q.to ?? todayIST();
+    const from = q.from;
+
+    // which plants this user may see, narrowed to the ones asked for
+    const params: unknown[] = [ctx.tenantId];
+    let where = 'tenant_id = $1';
+    if (!ctx.isClientAdmin && !ctx.isManagement) {
       const ids = Object.keys(ctx.plantRoles);
-      if (ids.length === 0) return emptySummary();
-      plantFilter = ` AND plant_id = ANY($${idx++})`;
-      baseParams.push(ids);
+      if (ids.length === 0) return { asOf, from: from ?? null, plants: [] };
+      params.push(ids);
+      where += ` AND id = ANY($${params.length})`;
     }
-
-    const today = new Date().toISOString().slice(0, 10);
-
-    // ---- Up-to-date totals ----
-    const utd = await one<{
-      total_billed: string; total_penalty: string; total_received: string;
-      sd_held: string; withhold_held: string;
-    }>(tx, `
-      SELECT
-        coalesce((SELECT sum(total_amount) FROM app.om_bills WHERE tenant_id = $1 ${plantFilter}), 0) AS total_billed,
-        coalesce((SELECT sum(penalty_deduction) FROM app.om_bills WHERE tenant_id = $1 ${plantFilter}), 0) AS total_penalty,
-        coalesce((SELECT sum(amount) FROM app.om_payments WHERE tenant_id = $1 ${plantFilter}), 0) AS total_received,
-        coalesce((SELECT sum(sd_deduction) FROM app.om_bills WHERE tenant_id = $1 ${plantFilter}), 0) AS sd_held,
-        coalesce((SELECT sum(withhold_deduction - withhold_released) FROM app.om_bills WHERE tenant_id = $1 ${plantFilter}), 0) AS withhold_held
-    `, baseParams);
-
-    const totalBilled = +utd.total_billed;
-    const totalPenalty = +utd.total_penalty;
-    const totalReceived = +utd.total_received;
-    const sdHeld = +utd.sd_held;
-    const withholdHeld = +utd.withhold_held;
-    const balanceIncludingRefundable = totalBilled - totalPenalty - totalReceived;
-    const balanceBeforeRefundable = balanceIncludingRefundable - sdHeld - withholdHeld;
-
-    // ---- Selected period ----
-    let periodBilled = 0, periodReceived = 0, openingBilled = 0, openingReceived = 0;
-    if (q.from && q.to) {
-      const sp = await one<{ billed: string; received: string; opening_billed: string; opening_received: string }>(tx, `
-        SELECT
-          coalesce((SELECT sum(total_amount - penalty_deduction) FROM app.om_bills WHERE tenant_id = $1 ${plantFilter} AND submission_date >= $${idx} AND submission_date <= $${idx + 1}), 0) AS billed,
-          coalesce((SELECT sum(amount) FROM app.om_payments WHERE tenant_id = $1 ${plantFilter} AND payment_date >= $${idx} AND payment_date <= $${idx + 1}), 0) AS received,
-          coalesce((SELECT sum(total_amount - penalty_deduction) FROM app.om_bills WHERE tenant_id = $1 ${plantFilter} AND submission_date < $${idx}), 0) AS opening_billed,
-          coalesce((SELECT sum(amount) FROM app.om_payments WHERE tenant_id = $1 ${plantFilter} AND payment_date < $${idx}), 0) AS opening_received
-      `, [...baseParams, q.from, q.to]);
-      periodBilled = +sp.billed;
-      periodReceived = +sp.received;
-      openingBilled = +sp.opening_billed;
-      openingReceived = +sp.opening_received;
+    const wanted = q.plantId ? [q.plantId] : q.plantIds;
+    if (wanted) {
+      params.push(wanted);
+      where += ` AND id = ANY($${params.length})`;
     }
-    const openingBalance = openingBilled - openingReceived;
-    const closingBalance = openingBalance + periodBilled - periodReceived;
+    const plants = await many<{ id: string; code: string; name: string; type: string; capacity_mld: string }>(
+      tx,
+      `SELECT id, code, name, type, capacity_mld FROM app.plants WHERE ${where} ORDER BY name`,
+      params,
+    );
+    if (plants.length === 0) return { asOf, from: from ?? null, plants: [] };
+    const ids = plants.map((p) => p.id);
 
-    // ---- Aging ----
-    // All bills, compute balance per bill (FIFO). Pull all bills + payments for this tenant/filter.
-    const bills = await many<{
-      id: string; plant_id: string; total_amount: string; penalty_deduction: string;
-      due_date: string; submission_date: string;
-    }>(tx, `
-      SELECT id, plant_id, total_amount, penalty_deduction, due_date, submission_date
-        FROM app.om_bills WHERE tenant_id = $1 ${plantFilter}
-       ORDER BY due_date ASC, submission_date ASC
-    `, baseParams);
+    const billRows = await many<Record<string, unknown>>(
+      tx,
+      `SELECT ${BILL_COLS} FROM app.om_bills WHERE tenant_id = $1 AND plant_id = ANY($2)
+        ORDER BY submission_date ASC, created_at ASC, id ASC`,
+      [ctx.tenantId, ids],
+    );
+    const payRows = await many<Record<string, unknown>>(
+      tx,
+      `SELECT ${PAYMENT_COLS} FROM app.om_payments WHERE tenant_id = $1 AND plant_id = ANY($2)
+        ORDER BY payment_date ASC, created_at ASC, id ASC`,
+      [ctx.tenantId, ids],
+    );
 
-    const payments = await many<{ plant_id: string; amount: string }>(tx, `
-      SELECT plant_id, amount FROM app.om_payments WHERE tenant_id = $1 ${plantFilter}
-       ORDER BY payment_date ASC, created_at ASC
-    `, baseParams);
-
-    // FIFO per plant: group payments and bills by plant, subtract oldest first
-    const payByPlant = new Map<string, number>();
-    for (const p of payments) {
-      payByPlant.set(p.plant_id, (payByPlant.get(p.plant_id) ?? 0) + +p.amount);
-    }
-
-    const aging = { due: 0, notDue: 0, notSubmitted: 0, overdue_0_90: 0, overdue_91_180: 0, overdue_181_270: 0, overdue_271_365: 0, overdue_beyond_365: 0 };
-    // Track per-plant balances for the breakdown
-    const plantStats = new Map<string, { totalBilled: number; totalReceived: number; due: number; overdue: number }>();
-
-    for (const b of bills) {
-      const pid = b.plant_id;
-      if (!plantStats.has(pid)) plantStats.set(pid, { totalBilled: 0, totalReceived: 0, due: 0, overdue: 0 });
-      const ps = plantStats.get(pid)!;
-      const debit = +b.total_amount - +b.penalty_deduction; // amount the owner actually has to pay for this bill
-      ps.totalBilled += +b.total_amount;
-    }
-    // Apply payments FIFO per plant to compute pending per bill
-    const billPending: Array<{ pending: number; dueDate: string; plantId: string }> = [];
-    const remaining = new Map<string, number>(payByPlant);
-
-    for (const b of bills) {
-      const pid = b.plant_id;
-      const debit = +b.total_amount - +b.penalty_deduction;
-      let rem = remaining.get(pid) ?? 0;
-      let pending: number;
-      if (rem >= debit) {
-        pending = 0;
-        remaining.set(pid, rem - debit);
-      } else {
-        pending = debit - rem;
-        remaining.set(pid, 0);
-      }
-      billPending.push({ pending, dueDate: b.due_date, plantId: pid });
-    }
-
-    // Classify each bill's pending amount into aging buckets
-    const todayMs = new Date(`${today}T00:00:00`).getTime();
-    for (const bp of billPending) {
-      if (bp.pending <= 0) continue;
-      const dueMs = new Date(`${bp.dueDate}T00:00:00`).getTime();
-      const daysLate = Math.floor((todayMs - dueMs) / 86_400_000);
-
-      if (!plantStats.has(bp.plantId)) plantStats.set(bp.plantId, { totalBilled: 0, totalReceived: 0, due: 0, overdue: 0 });
-      const ps = plantStats.get(bp.plantId)!;
-
-      if (daysLate < 0) {
-        // Not yet due
-        aging.notDue += bp.pending;
-      } else if (daysLate <= 90) {
-        aging.overdue_0_90 += bp.pending;
-        aging.due += bp.pending;
-        ps.due += bp.pending;
-        ps.overdue += bp.pending;
-      } else if (daysLate <= 180) {
-        aging.overdue_91_180 += bp.pending;
-        aging.due += bp.pending;
-        ps.due += bp.pending;
-        ps.overdue += bp.pending;
-      } else if (daysLate <= 270) {
-        aging.overdue_181_270 += bp.pending;
-        aging.due += bp.pending;
-        ps.due += bp.pending;
-        ps.overdue += bp.pending;
-      } else if (daysLate <= 365) {
-        aging.overdue_271_365 += bp.pending;
-        aging.due += bp.pending;
-        ps.due += bp.pending;
-        ps.overdue += bp.pending;
-      } else {
-        aging.overdue_beyond_365 += bp.pending;
-        aging.due += bp.pending;
-        ps.due += bp.pending;
-        ps.overdue += bp.pending;
-      }
-    }
-
-    // "Not Submitted" estimation: months without bills, valued at latest bill amount
-    // (we skip this for now — requires contract/plant start date logic to be decided)
-
-    // ---- Plant breakdown (Client Admin only) ----
-    let plantBreakdown: OmSummaryResult['plantBreakdown'] = [];
-    if (ctx.isClientAdmin || ctx.isManagement) {
-      const plants = await many<{ id: string; name: string; code: string }>(tx,
-        `SELECT id, name, code FROM app.plants WHERE tenant_id = $1 ORDER BY name`, [ctx.tenantId]);
-      // Add received totals per plant
-      for (const p of payments) {
-        if (!plantStats.has(p.plant_id)) plantStats.set(p.plant_id, { totalBilled: 0, totalReceived: 0, due: 0, overdue: 0 });
-        plantStats.get(p.plant_id)!.totalReceived += +p.amount;
-      }
-      plantBreakdown = plants.map((p) => {
-        const s = plantStats.get(p.id) ?? { totalBilled: 0, totalReceived: 0, due: 0, overdue: 0 };
-        return {
-          plantId: p.id, plantName: p.name, plantCode: p.code,
-          totalBilled: s.totalBilled, totalReceived: s.totalReceived,
-          balance: s.totalBilled - s.totalReceived,
-          due: s.due, overdue: s.overdue,
-        };
-      });
-    }
+    const bills: CalcBill[] = billRows.map((r) => ({
+      id: String(r.id),
+      plantId: String(r.plantId),
+      serviceMonth: String(r.serviceMonth),
+      submissionDate: toDay(r.submissionDate),
+      dueDate: toDay(r.dueDate),
+      fixedCharge: toNum(r.fixedCharge),
+      variableCharge: toNum(r.variableCharge),
+      beforeGst: toNum(r.beforeGst),
+      gstRate: toNum(r.gstRate),
+      gstAmount: toNum(r.gstAmount),
+      totalAmount: toNum(r.totalAmount),
+      penaltyDeduction: toNum(r.penaltyDeduction),
+      sdDeduction: toNum(r.sdDeduction),
+      withholdDeduction: toNum(r.withholdDeduction),
+      withholdReleased: toNum(r.withholdReleased),
+      statutoryDeduction: toNum(r.statutoryDeduction),
+      otherDeduction: toNum(r.otherDeduction),
+      certifiedAmount: toNum(r.certifiedAmount),
+      notes: toText(r.notes),
+    }));
+    const pays: CalcPayment[] = payRows.map((r) => ({
+      id: String(r.id),
+      plantId: String(r.plantId),
+      paymentDate: toDay(r.paymentDate),
+      amount: toNum(r.amount),
+      reference: toText(r.reference),
+      notes: toText(r.notes),
+    }));
 
     return {
-      selectedPeriod: { openingBalance, billed: periodBilled, received: periodReceived, closingBalance },
-      upToDate: { totalBilled, totalPenalty, totalReceived, balanceBeforeRefundable, sdHeld, withholdHeld, balanceIncludingRefundable },
-      aging,
-      plantBreakdown,
+      asOf,
+      from: from ?? null,
+      plants: plants.map((p) => ({
+        plantId: p.id,
+        plantName: p.name,
+        plantCode: p.code,
+        plantType: p.type,
+        capacityMld: toNum(p.capacity_mld),
+        ...computePlant(
+          bills.filter((b) => b.plantId === p.id),
+          pays.filter((y) => y.plantId === p.id),
+          from,
+          asOf,
+        ),
+      })),
     };
   });
+}
+
+/** The plant-wise popups: every selected plant's ledger, registers, outstanding bills and unbilled months. */
+export function getDetail(ctx: Ctx, q: BillingQuery): Promise<OmDetailResult> {
+  return loadPlants(ctx, q);
+}
+
+/** The two big cards and the 8 aging blocks: the selected plants added together. */
+export async function getSummary(ctx: Ctx, q: BillingQuery): Promise<OmSummaryResult> {
+  const { asOf, from, plants } = await loadPlants(ctx, q);
+  const all = plants.map((p) => p.totals);
+  const add = (f: (t: PlantTotals) => number) => all.reduce((a, t) => a + f(t), 0);
+  const aging = emptyAging();
+  for (const k of Object.keys(aging) as Array<keyof typeof aging>) aging[k] = add((t) => t.aging[k]);
+  // the up-to-date card starts at the earliest bill of any selected plant
+  const first = all
+    .filter((t) => t.upToDate.firstSubmission)
+    .sort((a, b) => String(a.upToDate.firstSubmission).localeCompare(String(b.upToDate.firstSubmission)))[0];
+  return {
+    asOf,
+    from,
+    gstRates: [...new Set(all.flatMap((t) => t.gstRates))].sort((a, b) => a - b),
+    selectedPeriod: {
+      totalBilled: add((t) => t.period.totalBilled),
+      gstAmount: add((t) => t.period.gstAmount),
+      certified: add((t) => t.period.certified),
+      afterDeduction: add((t) => t.period.afterDeduction),
+      received: add((t) => t.period.received),
+      openingBalance: add((t) => t.period.openingBalance),
+      closingBalance: add((t) => t.period.closingBalance),
+      billCount: add((t) => t.period.billCount),
+      receiptCount: add((t) => t.period.receiptCount),
+    },
+    upToDate: {
+      from: first?.upToDate.from ?? null,
+      totalBilled: add((t) => t.upToDate.totalBilled),
+      gstAmount: add((t) => t.upToDate.gstAmount),
+      received: add((t) => t.upToDate.received),
+      afterDeduction: add((t) => t.upToDate.afterDeduction),
+      balanceBeforeRefundable: add((t) => t.upToDate.balanceBeforeRefundable),
+      sdHeld: add((t) => t.upToDate.sdHeld),
+      withholdHeld: add((t) => t.upToDate.withholdHeld),
+      balanceIncludingRefundable: add((t) => t.upToDate.balance),
+      billCount: add((t) => t.upToDate.billCount),
+      receiptCount: add((t) => t.upToDate.receiptCount),
+    },
+    aging,
+  };
 }
 
 /** Ledger: bills and payments interleaved, ordered by date, with running balance. */
@@ -541,13 +515,4 @@ export async function getLedger(
       };
     });
   });
-}
-
-function emptySummary(): OmSummaryResult {
-  return {
-    selectedPeriod: { openingBalance: 0, billed: 0, received: 0, closingBalance: 0 },
-    upToDate: { totalBilled: 0, totalPenalty: 0, totalReceived: 0, balanceBeforeRefundable: 0, sdHeld: 0, withholdHeld: 0, balanceIncludingRefundable: 0 },
-    aging: { due: 0, notDue: 0, notSubmitted: 0, overdue_0_90: 0, overdue_91_180: 0, overdue_181_270: 0, overdue_271_365: 0, overdue_beyond_365: 0 },
-    plantBreakdown: [],
-  };
 }

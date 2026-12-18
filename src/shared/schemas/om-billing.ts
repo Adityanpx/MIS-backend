@@ -77,6 +77,12 @@ export const omPaymentListQuery = z.object({
 
 export const omSummaryQuery = z.object({
   plantId: uuid.optional(),
+  /** Comma-separated plant ids: the plants the overview has selected. */
+  plantIds: z
+    .string()
+    .transform((s) => s.split(',').filter(Boolean))
+    .pipe(z.array(uuid).max(500))
+    .optional(),
   from: isoDate.optional(),
   to: isoDate.optional(),
 }).strict();
