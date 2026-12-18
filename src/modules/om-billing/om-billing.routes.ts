@@ -28,7 +28,7 @@ omBillingRouter.get('/bills', accountState('read'), h(async (req, res) => {
 
 omBillingRouter.get('/bills/:id', accountState('read'), h(async (req, res) => {
   const ctx = clientCtx(req);
-  ok(res, await svc.getBill(ctx, req.params.id));
+  ok(res, await svc.getBill(ctx, req.params.id!));
 }));
 
 omBillingRouter.post('/bills', forbidManagement, accountState('write'), h(async (req, res) => {
@@ -40,7 +40,7 @@ omBillingRouter.post('/bills', forbidManagement, accountState('write'), h(async 
 omBillingRouter.patch('/bills/:id', forbidManagement, accountState('write'), h(async (req, res) => {
   const ctx = clientCtx(req);
   const body = parseBody(req, om.omBillPatchBody);
-  ok(res, await svc.patchBill(ctx, req.params.id, body, requestMeta(req)));
+  ok(res, await svc.patchBill(ctx, req.params.id!, body, requestMeta(req)));
 }));
 
 // ── Payments ──
@@ -60,7 +60,7 @@ omBillingRouter.post('/payments', forbidManagement, accountState('write'), h(asy
 omBillingRouter.patch('/payments/:id', forbidManagement, accountState('write'), h(async (req, res) => {
   const ctx = clientCtx(req);
   const body = parseBody(req, om.omPaymentPatchBody);
-  ok(res, await svc.patchPayment(ctx, req.params.id, body, requestMeta(req)));
+  ok(res, await svc.patchPayment(ctx, req.params.id!, body, requestMeta(req)));
 }));
 
 // ── Summary / Aging ──
