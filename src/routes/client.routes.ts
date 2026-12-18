@@ -15,6 +15,7 @@ import { notificationsRouter } from '../modules/notifications/notifications.rout
 import { announcementsClientRouter } from '../modules/platform/announcements.routes';
 import { publicRouter } from '../modules/platform/public.routes';
 import { plantsRouter } from '../modules/plants/plants.routes';
+import { omBillingRouter } from '../modules/om-billing/om-billing.routes';
 import { overviewRouter, portfolioRouter } from '../modules/insights/insights.routes';
 
 export const clientApiRouter = Router();
@@ -35,5 +36,6 @@ clientApiRouter.use('/overview', overviewRouter);
 clientApiRouter.use('/notifications', notificationsRouter);
 clientApiRouter.use('/exports', exportsRouter);
 clientApiRouter.use('/billing', clientBillingRouter);
+clientApiRouter.use('/om-billing', omBillingRouter);
 clientApiRouter.use('/banners', bannersRouter);
 clientApiRouter.use('/announcements', announcementsClientRouter);
