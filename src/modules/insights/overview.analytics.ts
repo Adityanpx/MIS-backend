@@ -149,6 +149,10 @@ export async function analytics(ctx: ClientCtx, from: string, to: string) {
       const bgeStat = bge
         ? { avg: bge.avg, min: bge.min, max: bge.max, exceedDays: bge.exceedDays, standard: bge.standard }
         : null;
+      const dgPart = parts.find((x) => x.code === 'DG_KWH');
+      const dgStat = dgPart
+        ? { avg: dgPart.avg, min: dgPart.min, max: dgPart.max, exceedDays: dgPart.exceedDays, standard: dgPart.standard }
+        : null;
       const chems = chemicals(b).map((i) => {
         const c = sumStatOf(b, i.consumedCode, w);
         return {
@@ -184,6 +188,7 @@ export async function analytics(ctx: ClientCtx, from: string, to: string) {
         powerKwhPerM3: inflow.total > 0 ? power.total / (inflow.total * 1000) : null,
         ebStat,
         bgeStat,
+        dgStat,
         chemicals: chems,
         inlet: labParams(b, 'inlet').map((x) => qualityOf(b, x, w)),
         outlet: labParams(b, 'outlet').map((x) => qualityOf(b, x, w)),
@@ -731,7 +736,18 @@ export async function plantDaily(
 }
 
 // ------------------------------------------------------------------ plant-by-plant daily detail
-export const DETAIL_KINDS = ['treated', 'power', 'biogas', 'chemical', 'inlet', 'outlet'] as const;
+export const DETAIL_KINDS = [
+  'treated',
+  'power',
+  'biogas',
+  'dg',
+  'chemical',
+  'inlet',
+  'outlet',
+  'staff',
+  'safety',
+  'expense',
+] as const;
 export type DetailKind = (typeof DETAIL_KINDS)[number];
 type Cell = string | number | null;
 interface Col {
@@ -746,6 +762,8 @@ interface DetailTable {
   columns: Col[];
   rows: Array<Record<string, Cell>>;
   footer: Array<Record<string, Cell>>;
+  /** Facts the cards need that are not table cells (a safety item's required standard, the expense alert limit). */
+  meta?: Record<string, Cell>;
 }
 
 const stat = (
@@ -796,6 +814,91 @@ function sumTable(
       usable.map((c) => c.key),
       vals,
     ),
+  };
+}
+
+const mean = (x: number[]) => sumOf(x) / x.length;
+const numbersOf = (rows: Array<Record<string, Cell>>, key: string) =>
+  rows.map((r) => r[key]).filter((v): v is number => typeof v === 'number');
+
+/** Staff Attendance: one table per staff category, a row per day (Total / Vacant / Present / On-Leave / Absent). */
+function staffTables(b: Bundle, w: Win): DetailTable[] {
+  return b.settings.staff.map((c) => {
+    const rows = [...eachDay(w)].map((d) => {
+      const logged = b.data.days.has(d);
+      return {
+        date: d,
+        total: logged ? (valueAt(c.strengths, d) ?? null) : null,
+        vacant: dayValue(b.data, b.derived, c.vacantCode, d),
+        present: dayValue(b.data, b.derived, c.presentCode, d),
+        leave: dayValue(b.data, b.derived, c.leaveCode, d),
+        absent: b.derived.get(d)?.absent[c.code] ?? null,
+      } as Record<string, Cell>;
+    });
+    const cols = ['total', 'vacant', 'present', 'leave', 'absent'];
+    const vals = Object.fromEntries(cols.map((k) => [k, numbersOf(rows, k)]));
+    return {
+      key: `staff:${c.code}`,
+      title: c.name,
+      columns: [
+        { key: 'date', header: 'Date' },
+        { key: 'total', header: 'Total (Nos)' },
+        { key: 'vacant', header: 'Vacant (Nos)' },
+        { key: 'present', header: 'Present (Nos)' },
+        { key: 'leave', header: 'On-Leave (Nos)' },
+        { key: 'absent', header: 'Absent (Nos)' },
+      ],
+      rows,
+      footer: [stat('Average', cols, vals, mean)],
+      meta: { code: c.code, name: c.name },
+    };
+  });
+}
+
+/** Safety Items: one table per item (the days' available count) and its required standard. */
+function safetyTables(b: Bundle, w: Win): DetailTable[] {
+  return b.settings.safety.map((i) => {
+    const rows = [...eachDay(w)].map(
+      (d) => ({ date: d, v: dayValue(b.data, b.derived, i.availableCode, d) }) as Record<string, Cell>,
+    );
+    return {
+      key: `safety:${i.code}`,
+      title: i.name,
+      columns: [
+        { key: 'date', header: 'Date' },
+        { key: 'v', header: 'Available (Nos)' },
+      ],
+      rows,
+      footer: statFooter(['v'], { v: numbersOf(rows, 'v') }, false),
+      meta: { code: i.code, name: i.name, standard: valueAt(i.required, w.to) ?? null },
+    };
+  });
+}
+
+/** Local Site Expenses: the day's cash expense and its description, plus the cash alert limit as the standard. */
+function expenseTable(b: Bundle, w: Win): DetailTable | null {
+  const expenseP = b.settings.params.find((p) => p.linkRole === 'expense');
+  if (!expenseP) return null;
+  const descP = b.settings.params.find((p) => p.linkRole === 'description');
+  const rows = [...eachDay(w)].map((d) => {
+    const desc = descP ? b.data.days.get(d)?.values[descP.code] : null;
+    return {
+      date: d,
+      v: dayValue(b.data, b.derived, expenseP.code, d),
+      description: typeof desc === 'string' ? desc : null,
+    } as Record<string, Cell>;
+  });
+  return {
+    key: 'expense',
+    title: "Today's Expense Amount",
+    columns: [
+      { key: 'date', header: 'Date' },
+      { key: 'v', header: 'Amount (₹)' },
+      { key: 'description', header: 'Description' },
+    ],
+    rows,
+    footer: statFooter(['v'], { v: numbersOf(rows, 'v') }),
+    meta: { standard: b.settings.cash.alertLimit ?? null },
   };
 }
 
@@ -900,8 +1003,8 @@ export async function analyticsDaily(
       const tables: DetailTable[] = [];
       for (const k of o.kinds) {
         if (k === 'treated') {
-          const t = sumTable(b, w, 'treated', 'Treated volume', [
-            { key: 'v', header: 'Treated volume (MLD)', codes: ['INFLOW'] },
+          const t = sumTable(b, w, 'treated', 'Sewage Inflow Volume', [
+            { key: 'v', header: 'Sewage inflow volume (MLD)', codes: ['INFLOW'] },
           ]);
           if (t) tables.push(t);
         } else if (k === 'power') {
@@ -913,6 +1016,18 @@ export async function analyticsDaily(
           const t = sumTable(b, w, 'biogas', 'Total Biogas Power Generated', [
             { key: 'bge', header: 'Biogas power (kWh)', codes: ['BGE_KWH'] },
           ]);
+          if (t) tables.push(t);
+        } else if (k === 'dg') {
+          const t = sumTable(b, w, 'dg', 'Diesel Generator Power Generation', [
+            { key: 'dg', header: 'Diesel generator power (kWh)', codes: ['DG_KWH'] },
+          ]);
+          if (t) tables.push(t);
+        } else if (k === 'staff') {
+          tables.push(...staffTables(b, w));
+        } else if (k === 'safety') {
+          tables.push(...safetyTables(b, w));
+        } else if (k === 'expense') {
+          const t = expenseTable(b, w);
           if (t) tables.push(t);
         } else if (k === 'chemical') {
           for (const i of chemicals(b)) if (!o.chem || i.code === o.chem) tables.push(chemTable(b, w, i));

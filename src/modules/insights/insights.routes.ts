@@ -27,6 +27,7 @@ import {
   plantFull,
   PLANT_DAILY_KINDS,
 } from './overview.analytics';
+import { listComplianceAcross } from '../compliance/compliance.service';
 import { overview } from './overview.service';
 import { portfolioTables } from './portfolio.export';
 import { portfolio, portfolioDefaultDate, PORTFOLIO_PERIODS } from './portfolio.service';
@@ -105,6 +106,13 @@ const dailyQuery = z
     title: z.string().max(120).optional(),
   })
   .strict();
+overviewRouter.get(
+  '/compliance',
+  asyncHandler(async (req, res) => {
+    const q = parseQuery(req, z.object({ plants: csv(z.string().uuid()).optional() }).strict());
+    ok(res, await listComplianceAcross(clientCtx(req), q.plants));
+  }),
+);
 overviewRouter.get(
   '/analytics/daily',
   asyncHandler(async (req, res) => {

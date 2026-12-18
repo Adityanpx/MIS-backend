@@ -30,6 +30,33 @@ export async function listCompliance(ctx: Ctx, plant: PlantCtx) {
     [ctx.tenantId, plant.id]));
 }
 
+/** Every plant's records the signed-in user may see (optionally narrowed to some plants), each with its plant name. */
+export async function listComplianceAcross(ctx: Ctx, plantIds?: string[]) {
+  return withTenant(T(ctx), async (tx) => {
+    const params: unknown[] = [ctx.tenantId];
+    let where = 'r.tenant_id = $1';
+    if (!ctx.isClientAdmin && !ctx.isManagement) {
+      const ids = Object.keys(ctx.plantRoles);
+      if (ids.length === 0) return [];
+      params.push(ids);
+      where += ` AND r.plant_id = ANY(${params.length})`;
+    }
+    if (plantIds) {
+      params.push(plantIds);
+      where += ` AND r.plant_id = ANY(${params.length})`;
+    }
+    return many(tx, `
+      SELECT r.id, r.kind, r.document, r.code_base AS "codeBase", r.code_no AS "codeNo", r.copy_type AS "copyType",
+        r.authority, r.bg_number AS "bgNumber", r.bg_value AS "bgValue", r.policy_number AS "policyNumber",
+        r.sum_assured_value AS "sumAssuredValue", r.premium_amount AS "premiumAmount",
+        r.persons_insured_no AS "personsInsuredNo", r.valid_from AS "validFrom", r.expiry, r.applicability, r.notes,
+        r.created_at AS "createdAt", r.updated_at AS "updatedAt", r.plant_id AS "plantId", p.name AS "plantName"
+        FROM app.compliance_records r JOIN app.plants p ON p.id = r.plant_id AND p.tenant_id = r.tenant_id
+       WHERE ${where}
+       ORDER BY p.name, r.kind, r.code_base NULLS LAST, r.created_at`, params);
+  });
+}
+
 async function loadRecord(tx: Tx, ctx: Ctx, plant: PlantCtx, id: string) {
   const r = await maybeOne<Record<string, unknown>>(tx,
     `SELECT ${RECORD_COLS} FROM app.compliance_records WHERE tenant_id = $1 AND plant_id = $2 AND id = $3`,
