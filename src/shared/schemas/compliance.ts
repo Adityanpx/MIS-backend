@@ -27,4 +27,19 @@ export const complianceRecordBody = z.object({
   notes: text(1000),
 }).strict();
 
-export const compliancePatchBody = complianceRecordBody.partial().strict();
+/** Editing: every field optional, and the optional ones may be sent as null to clear them (the form lets you blank a field). */
+export const compliancePatchBody = z.object({
+  document: complianceRecordBody.shape.document,
+  copyType: z.enum(COMPLIANCE_COPY_TYPES),
+  authority: text(200).nullable(),
+  bgNumber: text(80).nullable(),
+  bgValue: money.nullable(),
+  policyNumber: text(80).nullable(),
+  sumAssuredValue: money.nullable(),
+  premiumAmount: money.nullable(),
+  personsInsuredNo: z.coerce.number().int().min(0).max(100000).nullable(),
+  validFrom: isoDate.nullable(),
+  expiry: isoDate.nullable(),
+  applicability: z.enum(COMPLIANCE_APPLICABILITY),
+  notes: text(1000).nullable(),
+}).partial().strict();
