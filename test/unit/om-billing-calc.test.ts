@@ -1,134 +1,171 @@
 import { computePlant, type CalcBill, type CalcPayment } from '../../src/modules/om-billing/om-billing.calc';
 
-/** The first rows of the client's own tracker (STP-120): April 2025 carries a ₹5,00,000 penalty. */
-const bill = (o: Partial<CalcBill> & Pick<CalcBill, 'id' | 'serviceMonth' | 'submissionDate' | 'dueDate'>): CalcBill => ({
-  plantId: 'p1',
-  fixedCharge: 2_000_000,
-  variableCharge: 1_200_000,
-  beforeGst: 3_200_000,
-  gstRate: 0.18,
-  gstAmount: 576_000,
-  totalAmount: 3_776_000,
-  penaltyDeduction: 0,
-  sdDeduction: 160_000,
-  withholdDeduction: 0,
-  withholdReleased: 0,
-  statutoryDeduction: 0,
-  otherDeduction: 0,
-  certifiedAmount: 3_616_000,
-  notes: null,
-  ...o,
-});
+/**
+ * The client's own tracker (O&M BILLING & PAYMENT TRACKER.xlsx, ACCOUNT LEDGER sheet), STP-120:
+ * 20 monthly bills April 2025 … November 2026 (submitted on the 5th of the next month) and 3 lump-sum payments.
+ * Statutory 4% and SD/Retain 5% of the amount before GST; April 2025 carries ₹5,00,000 penalty and ₹2,00,000 withhold,
+ * the withhold is released with the October 2025 bill. The expected figures are the workbook's and the dashboard's.
+ */
+const addMonth = (ym: string, n: number): string => {
+  const [y, m] = ym.split('-').map(Number) as [number, number];
+  const d = new Date(Date.UTC(y, m - 1 + n, 1));
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+};
+const lastDay = (ym: string) => {
+  const [y, m] = ym.split('-').map(Number) as [number, number];
+  return new Date(Date.UTC(y, m, 0)).toISOString().slice(0, 10);
+};
+const plus45 = (iso: string) => new Date(Date.parse(`${iso}T00:00:00Z`) + 45 * 86_400_000).toISOString().slice(0, 10);
 
-const apr = bill({
-  id: 'b-apr',
-  serviceMonth: '2025-04',
-  submissionDate: '2025-05-05',
-  dueDate: '2025-06-19',
-  penaltyDeduction: 500_000,
-  withholdDeduction: 200_000,
-  certifiedAmount: 2_916_000,
-});
-const may = bill({ id: 'b-may', serviceMonth: '2025-05', submissionDate: '2025-06-05', dueDate: '2025-07-20' });
-const jun = bill({ id: 'b-jun', serviceMonth: '2025-06', submissionDate: '2025-07-05', dueDate: '2025-08-19' });
-const pay = (id: string, paymentDate: string, amount: number, reference: string | null = null): CalcPayment => ({
+const bill = (i: number): CalcBill => {
+  const month = addMonth('2025-04', i);
+  const submissionDate = `${addMonth(month, 1)}-05`;
+  const high = i >= 12; // from April 2026 the monthly rate rises
+  const fixedCharge = high ? 2_200_000 : 2_000_000;
+  const variableCharge = high ? 1_400_000 : 1_200_000;
+  const beforeGst = fixedCharge + variableCharge;
+  const gstAmount = beforeGst * 0.18;
+  return {
+    id: `b${i}`,
+    plantId: 'p1',
+    category: 'O&M',
+    serviceMonth: month,
+    serviceFrom: `${month}-01`,
+    serviceTo: lastDay(month),
+    submissionDate,
+    dueDate: plus45(submissionDate),
+    fixedCharge,
+    variableCharge,
+    beforeGst,
+    gstRate: 0.18,
+    gstAmount,
+    totalAmount: beforeGst + gstAmount,
+    statutoryDeduction: beforeGst * 0.04,
+    sdDeduction: beforeGst * 0.05,
+    penaltyDeduction: i === 0 ? 500_000 : 0,
+    withholdDeduction: i === 0 ? 200_000 : 0,
+    withholdReleased: i === 6 ? 200_000 : 0, // October 2025 bill
+    otherDeduction: 0,
+    shortCertified: 0,
+    certifiedAmount: 0,
+    notes: null,
+  };
+};
+const BILLS = Array.from({ length: 20 }, (_, i) => bill(i));
+const pay = (id: string, paymentDate: string, amount: number): CalcPayment => ({
   id,
   plantId: 'p1',
+  category: 'O&M',
   paymentDate,
   amount,
-  reference,
+  reference: null,
   notes: null,
 });
+const PAYMENTS = [pay('y1', '2025-06-12', 4_500_000), pay('y2', '2026-03-13', 20_000_000), pay('y3', '2026-12-11', 42_500_000)];
 
-describe('O&M billing (the client dashboard rules)', () => {
-  it('ledger: bill = total − penalty − statutory − other, running balance, bills before payments', () => {
-    const r = computePlant([apr, may, jun], [pay('p-1', '2025-06-12', 4_500_000, 'Payment tracker · row 8')], undefined, '2025-12-31');
-    expect(r.ledger.map((l) => [l.date, l.description, l.billed, l.received, l.balance])).toEqual([
-      ['2025-05-05', 'Bill · April 2025', 3_276_000, null, 3_276_000],
-      ['2025-06-05', 'Bill · May 2025', 3_776_000, null, 7_052_000],
-      ['2025-06-12', 'Client payment · Payment tracker · row 8', null, 4_500_000, 2_552_000],
-      ['2025-07-05', 'Bill · June 2025', 3_776_000, null, 6_328_000],
+describe('O&M billing (the client tracker and revised dashboard rules)', () => {
+  it('a bill: net payable = total − (statutory + SD + penalty + withhold) + released; certified = net − short', () => {
+    const r = computePlant([BILLS[0]!, BILLS[1]!], [], undefined, '2025-12-31');
+    // April 2025: 3,776,000 − (128,000 + 160,000 + 500,000 + 200,000) = 2,788,000
+    expect(r.bills[0]!.netPayable).toBe(2_788_000);
+    expect(r.bills[0]!.certifiedAmount).toBe(2_788_000);
+    expect(r.bills[1]!.netPayable).toBe(3_488_000);
+    const short = { ...BILLS[1]!, shortCertified: 88_000 };
+    const s = computePlant([short], [], undefined, '2025-12-31');
+    expect(s.bills[0]!.netPayable).toBe(3_488_000);
+    expect(s.bills[0]!.certifiedAmount).toBe(3_400_000);
+    expect(s.ledger[0]).toMatchObject({ net: 3_488_000, certified: 3_400_000, short: 88_000 });
+  });
+
+  it('ACCOUNT LEDGER: the workbook running columns Y, AA, AB, AC', () => {
+    const r = computePlant(BILLS, PAYMENTS, undefined, '2026-12-31');
+    // workbook rows 7, 8, 9 (payment), 10 … 29
+    expect(r.ledger.map((l) => [l.entry, l.balance, l.retention, l.hold, l.after]).slice(0, 4)).toEqual([
+      ['Billing', 2_788_000, 128_000, 200_000, 3_116_000],
+      ['Billing', 6_276_000, 256_000, 200_000, 6_732_000],
+      ['Payment', 1_776_000, 256_000, 200_000, 2_232_000],
+      ['Billing', 5_264_000, 384_000, 200_000, 5_848_000],
     ]);
-    expect(r.bills.map((b) => b.trackerBalance)).toEqual([3_276_000, 7_052_000, 6_328_000]);
-    expect(r.payments[0]!.trackerBalance).toBe(2_552_000);
+    const last = r.ledger[r.ledger.length - 1]!;
+    expect(r.ledger).toHaveLength(23);
+    expect([last.balance, last.retention, last.hold, last.after]).toEqual([5_748_000, 2_688_000, 0, 8_436_000]);
+    // the October 2025 bill releases the withhold: hold falls from 200,000 to 0
+    expect(r.ledger.find((l) => l.id === 'b6')!.hold).toBe(0);
+    // payment rows carry only the payment columns
+    const p = r.ledger[2]!;
+    expect([p.paid, p.paymentDate, p.fixed, p.net]).toEqual([4_500_000, '2025-06-12', null, null]);
   });
 
-  it('statutory and other deductions reduce the amount billed', () => {
-    const b = bill({ id: 'x', serviceMonth: '2025-04', submissionDate: '2025-05-05', dueDate: '2025-06-19', statutoryDeduction: 10_000, otherDeduction: 5_000 });
-    const r = computePlant([b], [], undefined, '2025-12-31');
-    expect(r.totals.upToDate.afterDeduction).toBe(3_776_000 - 15_000);
-    expect(r.ledger[0]!.billed).toBe(3_761_000);
+  it('registers: bill side with running amount after GST, payment side with running total paid', () => {
+    const r = computePlant(BILLS, PAYMENTS, undefined, '2026-12-31');
+    expect(r.billingRegister).toHaveLength(20);
+    expect(r.billingRegister[19]!.balance).toBe(79_296_000);
+    expect(r.paymentRegister.map((x) => x.total)).toEqual([4_500_000, 24_500_000, 67_000_000]);
   });
 
-  it('cards: selected period, opening balance, up-to-date refundable amounts', () => {
-    const r = computePlant([apr, may, jun], [pay('p-1', '2025-06-12', 4_500_000)], '2025-06-01', '2025-07-31');
-    const t = r.totals;
-    expect(t.period).toMatchObject({
-      totalBilled: 3_776_000 * 2, // May + June bills submitted in the period
-      afterDeduction: 3_776_000 * 2,
-      certified: 3_616_000 * 2,
-      received: 4_500_000,
-      openingBalance: 3_276_000, // April, billed before the period
-      billCount: 2,
-      receiptCount: 1,
+  it('cards at 30-09-2026: the client dashboard screenshot', () => {
+    const r = computePlant(BILLS, PAYMENTS, '2026-09-01', '2026-09-30');
+    expect(r.totals.period).toEqual({
+      totalBilled: 4_248_000,
+      gstAmount: 648_000,
+      certified: 3_924_000,
+      netPayable: 3_924_000,
+      received: 0,
+      openingBalance: 32_552_000,
+      closingBalance: 36_476_000,
+      billCount: 1,
+      receiptCount: 0,
     });
-    expect(t.period.closingBalance).toBe(3_276_000 + 7_552_000 - 4_500_000);
-    expect(t.upToDate).toMatchObject({
-      totalBilled: 3_776_000 * 3,
-      gstAmount: 576_000 * 3,
-      received: 4_500_000,
-      sdHeld: 480_000,
-      withholdHeld: 200_000,
-      billCount: 3,
-      receiptCount: 1,
+    expect(r.totals.upToDate).toMatchObject({
+      totalBilled: 66_552_000,
+      gstAmount: 10_152_000,
+      received: 24_500_000,
+      netPayable: 60_976_000,
+      balanceBeforeRefundable: 36_476_000,
+      refundableHeld: 2_256_000,
+      withholdHeld: 0,
+      balance: 38_732_000,
+      billCount: 17,
+      receiptCount: 2,
       from: '2025-04-01',
     });
-    // before refundable = certified − received; balance = + SD held + withholding held
-    expect(t.upToDate.balanceBeforeRefundable).toBe(2_916_000 + 3_616_000 * 2 - 4_500_000);
-    expect(t.upToDate.balance).toBe(t.upToDate.balanceBeforeRefundable + 480_000 + 200_000);
-    expect(t.gstRates).toEqual([18]);
+    expect(r.totals.gstRates).toEqual([18]);
+    // the worksheets run to the period end only: the 11-12-2026 payment and the later bills are not shown
+    expect(r.ledger).toHaveLength(19);
+    expect(r.ledger[r.ledger.length - 1]!.after).toBe(38_732_000);
   });
 
-  it('aging: receipts clear the oldest certified amounts first; measured at the period end', () => {
-    // paid 3,000,000: April (certified 2,916,000) is cleared, 84,000 of May is cleared
-    const r = computePlant([apr, may], [pay('p-1', '2025-07-01', 3_000_000)], undefined, '2025-12-31');
-    expect(r.outstanding.map((o) => [o.serviceMonth, o.outstanding])).toEqual([['2025-05', 3_616_000 - 84_000]]);
-    // May is due 2025-07-20; at 2025-12-31 that is 164 days overdue → 91–180 block
-    expect(r.outstanding[0]!.daysOverdue).toBe(164);
-    expect(r.totals.aging).toMatchObject({ due: 3_532_000, overdue_91_180: 3_532_000, overdue_0_90: 0, notDue: 0 });
-  });
-
-  it('a bill not yet due at the period end is "not due"', () => {
-    const r = computePlant([may], [], undefined, '2025-07-01');
-    expect(r.totals.aging.notDue).toBe(3_616_000);
-    expect(r.totals.aging.due).toBe(0);
-    expect(r.outstanding[0]!.daysOverdue).toBeLessThan(0);
-  });
-
-  it('not submitted: months without a bill, valued at the latest bill (before GST + GST)', () => {
-    // bills for April and June only → May is missing; the period runs to the end of July → July is missing too
-    const r = computePlant([apr, jun], [], undefined, '2025-07-31');
-    expect(r.unbilled.map((u) => [u.month, u.from, u.to, u.total])).toEqual([
-      ['2025-05', '2025-05-01', '2025-05-31', 3_776_000],
-      ['2025-07', '2025-07-01', '2025-07-31', 3_776_000],
-    ]);
-    expect(r.totals.aging.notSubmitted).toBe(3_776_000 * 2);
-  });
-
-  it('register totals', () => {
-    const r = computePlant([apr, may], [pay('p-1', '2025-07-01', 1_000_000)], undefined, '2025-12-31');
-    expect(r.billTotals).toMatchObject({
-      fixedCharge: 4_000_000,
-      beforeGst: 6_400_000,
-      totalAmount: 7_552_000,
-      sdDeduction: 320_000,
-      penaltyDeduction: 500_000,
-      withholdDeduction: 200_000,
-      certifiedAmount: 6_532_000,
+  it('aging at 30-09-2026: receipts clear the oldest certified amounts first (client screenshot)', () => {
+    const r = computePlant(BILLS, PAYMENTS, '2026-09-01', '2026-09-30');
+    expect(r.totals.aging).toEqual({
+      due: 32_552_000,
+      notDue: 3_924_000,
+      notSubmitted: 4_248_000,
+      overdue_0_90: 11_772_000,
+      overdue_91_180: 10_900_000,
+      overdue_181_270: 9_880_000,
+      overdue_271_365: 0,
+      overdue_beyond_365: 0,
     });
-    expect(r.paymentTotals.amount).toBe(1_000_000);
-    expect(r.billTotals.balance).toBe(r.paymentTotals.balance);
-    expect(r.billTotals.balance).toBe(r.ledger[r.ledger.length - 1]!.balance);
+    // ₹2,45,00,000 clears every bill through October 2025; the rest eats into November 2025
+    expect(r.outstanding[0]).toMatchObject({ serviceMonth: '2025-11', outstanding: 2_904_000, daysOverdue: 254 });
+    expect(r.outstanding).toHaveLength(10);
+  });
+
+  it('not submitted: the month of the period end counts when it has no bill yet', () => {
+    const r = computePlant(BILLS, PAYMENTS, '2026-09-01', '2026-09-30');
+    expect(r.unbilled.map((u) => [u.month, u.from, u.to, u.total])).toEqual([['2026-09', '2026-09-01', '2026-09-30', 4_248_000]]);
+    // a skipped month in the middle is listed too
+    const gap = computePlant(BILLS.filter((b) => b.id !== 'b3'), [], undefined, '2026-12-31');
+    expect(gap.unbilled.map((u) => u.month)).toEqual(['2025-07', '2026-12']);
+  });
+
+  it('cards at 22-12-2026: after the ₹4.25 Cr payment', () => {
+    const r = computePlant(BILLS, PAYMENTS, '2026-12-01', '2026-12-22');
+    expect(r.totals.period).toMatchObject({ received: 42_500_000, openingBalance: 44_324_000, closingBalance: 5_748_000 });
+    expect(r.totals.upToDate.balanceBeforeRefundable).toBe(5_748_000);
+    expect(r.totals.aging.due).toBe(1_824_000);
+    expect(r.totals.aging.notDue).toBe(3_924_000);
   });
 
   it('nothing billed yet', () => {

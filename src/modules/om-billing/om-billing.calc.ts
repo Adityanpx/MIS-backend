@@ -1,11 +1,19 @@
 /**
  * O&M billing arithmetic, one plant at a time. Pure functions: no database, no Express.
  *
- * These rules are the client's own (Municipal_Operations_9_Plant_Dashboard_Revised.html) and must stay identical:
- *   - Bill amount after deduction = total − penalty − statutory − other   (SD and withholding are not in it)
- *   - Certified amount             = total − SD − penalty − withholding − statutory − other + withholding released
- *   - Receipts are applied bill by bill, oldest submission first, against the CERTIFIED amount of each bill
- *   - Aging is measured at the END of the selected period, not today
+ * These rules are the client's own (O&M BILLING & PAYMENT TRACKER.xlsx and the "Revised" dashboards,
+ * STP-120_Single_Plant_Dashboard_Revised.html / Municipal_Operations_9_Plant_Dashboard_Revised.html) and must stay identical:
+ *   - Total deduction = statutory + SD + penalty + withhold + other          (Excel: N + O + P + Q)
+ *   - Net payable     = total − total deduction + withhold released          (Excel: T = M − R + S)
+ *   - Certified       = net payable − short certified                        (Excel: U, V)
+ *   - ONE running balance per plant: every bill adds its net payable, every payment subtracts its amount
+ *       Balance Before Refundable = Σ net payable − Σ paid                   (Excel: Y)
+ *       SD/Retain Refundable      = Σ statutory deduction                    (Excel: AA, which adds column N)
+ *       Withhold Refundable       = Σ (withhold − withhold released)         (Excel: AB)
+ *       Balance After Refundable  = the three added                          (Excel: AC)
+ *   - Payments are lump sums on the account, never tied to one bill. For AGING only, receipts are applied to the
+ *     oldest bills first, against the CERTIFIED amount of each bill.
+ *   - Aging is measured at the END of the selected period, not today.
  *   - "Not submitted" = every service month from the first bill to the period end that has no bill,
  *     valued at the latest bill (before GST + GST)
  */
@@ -13,10 +21,16 @@ import { addMonths, diffDays, monthEnd, type ISODate } from '../../lib/dates';
 
 /* ------------------------------------------------------------------ input rows */
 
+export type OmCategory = 'O&M' | 'PV' | 'SD-CLAIM';
+
 export interface CalcBill {
   id: string;
   plantId: string;
-  serviceMonth: string; // YYYY-MM
+  category: OmCategory;
+  /** YYYY-MM of serviceFrom. */
+  serviceMonth: string;
+  serviceFrom: ISODate;
+  serviceTo: ISODate;
   submissionDate: ISODate;
   dueDate: ISODate;
   fixedCharge: number;
@@ -31,6 +45,8 @@ export interface CalcBill {
   withholdReleased: number;
   statutoryDeduction: number;
   otherDeduction: number;
+  shortCertified: number;
+  /** Recomputed from the parts by computePlant; whatever is stored is ignored. */
   certifiedAmount: number;
   notes: string | null;
 }
@@ -38,6 +54,7 @@ export interface CalcBill {
 export interface CalcPayment {
   id: string;
   plantId: string;
+  category: OmCategory;
   paymentDate: ISODate;
   amount: number;
   reference: string | null;
@@ -52,7 +69,7 @@ export interface PlantTotals {
     totalBilled: number;
     gstAmount: number;
     certified: number;
-    afterDeduction: number;
+    netPayable: number;
     received: number;
     openingBalance: number;
     closingBalance: number;
@@ -64,14 +81,15 @@ export interface PlantTotals {
     totalBilled: number;
     gstAmount: number;
     received: number;
-    afterDeduction: number;
+    netPayable: number;
     balanceBeforeRefundable: number;
-    sdHeld: number;
+    /** Refundable amount pending with the client (Σ statutory deduction). */
+    refundableHeld: number;
     withholdHeld: number;
     balance: number;
     billCount: number;
     receiptCount: number;
-    /** First day of the first billed service month. */
+    /** First day of the first bill's service period. */
     from: ISODate | null;
     firstSubmission: ISODate | null;
   };
@@ -88,27 +106,81 @@ export interface PlantTotals {
   gstRates: number[]; // percent, e.g. [18]
 }
 
+/** One row of the ACCOUNT LEDGER worksheet (28 columns incl. the spacer). Bill-only fields are null on payment rows. */
 export interface LedgerRow {
+  id: string;
   kind: 'bill' | 'payment';
+  /** Submission date (bill) or client payment date (payment): what the period filter looks at. */
+  date: ISODate;
+  entry: 'Billing' | 'Payment';
+  category: OmCategory;
+  submission: ISODate | null;
+  month: ISODate | null;
+  from: ISODate | null;
+  to: ISODate | null;
+  fixed: number | null;
+  variable: number | null;
+  before: number | null;
+  rate: number | null;
+  gst: number | null;
+  afterGst: number | null;
+  statutory: number | null;
+  sd: number | null;
+  penalty: number | null;
+  withhold: number | null;
+  /** Statutory + SD + Penalty + Withhold + Other (withhold released not netted: it has its own column). */
+  deductions: number | null;
+  released: number | null;
+  net: number | null;
+  certified: number | null;
+  short: number | null;
+  paid: number | null;
+  paymentDate: ISODate | null;
+  /** Running figures after this row. */
+  balance: number;
+  retention: number;
+  hold: number;
+  after: number;
+}
+
+/** BILLING REGISTER worksheet (13 columns): the bill side, with a running total of the amount after GST. */
+export interface BillingRegisterRow {
   id: string;
   date: ISODate;
-  description: string;
-  billed: number | null;
-  received: number | null;
+  entry: 'Billing';
+  category: OmCategory;
+  submission: ISODate;
+  month: ISODate;
+  from: ISODate;
+  to: ISODate;
+  fixed: number;
+  variable: number;
+  before: number;
+  rate: number;
+  gst: number;
+  afterGst: number;
   balance: number;
 }
 
+/** PAYMENTS REGISTER worksheet (4 columns). */
+export interface PaymentRegisterRow {
+  id: string;
+  date: ISODate;
+  entry: 'Payment';
+  paymentDate: ISODate;
+  paid: number;
+  total: number;
+}
+
 export interface BillRow extends CalcBill {
-  serviceFrom: ISODate;
-  serviceTo: ISODate;
   /** 1-based position among this plant's bills (oldest first). */
   serial: number;
-  trackerBalance: number;
+  /** Net payable = total − total deductions + withhold released. */
+  netPayable: number;
 }
 
 export interface PaymentRow extends CalcPayment {
   serial: number;
-  trackerBalance: number;
 }
 
 export interface OutstandingRow {
@@ -134,39 +206,26 @@ export interface UnbilledRow {
 
 export interface PlantBillingResult {
   totals: PlantTotals;
+  /** Everything up to the period end, oldest first; the screen hides rows before the period start. */
   ledger: LedgerRow[];
+  billingRegister: BillingRegisterRow[];
+  paymentRegister: PaymentRegisterRow[];
   bills: BillRow[];
   payments: PaymentRow[];
   /** Every bill with an open amount, with its age. The caller filters by aging block. */
   outstanding: OutstandingRow[];
   unbilled: UnbilledRow[];
-  /** "Project-to-date totals" row of the bill register. */
-  billTotals: Record<
-    | 'fixedCharge'
-    | 'variableCharge'
-    | 'beforeGst'
-    | 'gstAmount'
-    | 'totalAmount'
-    | 'sdDeduction'
-    | 'penaltyDeduction'
-    | 'withholdDeduction'
-    | 'withholdReleased'
-    | 'statutoryDeduction'
-    | 'otherDeduction'
-    | 'certifiedAmount'
-    | 'balance',
-    number
-  >;
-  /** "Project-to-date receipts" row of the payment register. */
-  paymentTotals: { amount: number; balance: number };
 }
 
 /* ------------------------------------------------------------------ helpers */
 
 const sum = <T>(xs: T[], f: (x: T) => number) => xs.reduce((a, x) => a + f(x), 0);
-const afterDeduction = (b: CalcBill) => b.totalAmount - b.penaltyDeduction - b.statutoryDeduction - b.otherDeduction;
-const monthLabel = (ym: string) =>
-  new Date(`${ym}-01T00:00:00Z`).toLocaleString('en-IN', { month: 'long', year: 'numeric', timeZone: 'UTC' });
+
+/** Statutory + SD + penalty + withhold + other: the "Total Deduction Amount" column. */
+export const totalDeduction = (b: CalcBill) =>
+  b.statutoryDeduction + b.sdDeduction + b.penaltyDeduction + b.withholdDeduction + b.otherDeduction;
+export const netPayable = (b: CalcBill) => b.totalAmount - totalDeduction(b) + b.withholdReleased;
+export const certifiedOf = (b: CalcBill) => netPayable(b) - b.shortCertified;
 
 export function emptyAging(): PlantTotals['aging'] {
   return {
@@ -184,30 +243,31 @@ export function emptyAging(): PlantTotals['aging'] {
 /* ------------------------------------------------------------------ one plant */
 
 /**
- * @param bills     every bill of the plant
- * @param payments  every payment of the plant
- * @param from      period start (inclusive); undefined = no opening balance
- * @param to        period end (inclusive); also the date aging is measured at
+ * @param allBills     every bill of the plant
+ * @param allPayments  every payment of the plant
+ * @param from         period start (inclusive); undefined = no opening balance
+ * @param to           period end (inclusive); also the date aging is measured at
  */
 export function computePlant(
-  bills: CalcBill[],
-  payments: CalcPayment[],
+  allBills: CalcBill[],
+  allPayments: CalcPayment[],
   from: ISODate | undefined,
   to: ISODate,
 ): PlantBillingResult {
   const byDate = <T>(key: (x: T) => string) => (a: T, b: T) => key(a).localeCompare(key(b));
+  const bills = allBills.map((b) => ({ ...b, certifiedAmount: certifiedOf(b) }));
   const billsToDate = bills.filter((b) => b.submissionDate <= to).sort(byDate((b) => b.submissionDate));
-  const paymentsToDate = payments.filter((p) => p.paymentDate <= to).sort(byDate((p) => p.paymentDate));
+  const paymentsToDate = allPayments.filter((p) => p.paymentDate <= to).sort(byDate((p) => p.paymentDate));
   const periodBills = billsToDate.filter((b) => !from || b.submissionDate >= from);
   const periodPayments = paymentsToDate.filter((p) => !from || p.paymentDate >= from);
 
   /* ---- selected period */
-  const pDebit = sum(periodBills, afterDeduction);
+  const pDebit = sum(periodBills, netPayable);
   const pCredit = sum(periodPayments, (p) => p.amount);
   const openingBalance = from
     ? sum(
         billsToDate.filter((b) => b.submissionDate < from),
-        afterDeduction,
+        netPayable,
       ) - sum(
         paymentsToDate.filter((p) => p.paymentDate < from),
         (p) => p.amount,
@@ -215,61 +275,68 @@ export function computePlant(
     : 0;
 
   /* ---- up to date */
-  const certified = sum(billsToDate, (b) => b.certifiedAmount);
   const credits = sum(paymentsToDate, (p) => p.amount);
-  const debits = sum(billsToDate, afterDeduction);
-  const beforeRefundable = certified - credits;
-  const sdHeld = sum(billsToDate, (b) => b.sdDeduction);
+  const debits = sum(billsToDate, netPayable);
+  const beforeRefundable = debits - credits;
+  const refundableHeld = sum(billsToDate, (b) => b.statutoryDeduction);
   const withholdHeld = sum(billsToDate, (b) => b.withholdDeduction) - sum(billsToDate, (b) => b.withholdReleased);
-  const balance = beforeRefundable + sdHeld + withholdHeld;
+  const balance = beforeRefundable + refundableHeld + withholdHeld;
 
-  /* ---- ledger: bills before payments on the same day, one running balance */
-  type Ev = { kind: 'bill' | 'payment'; id: string; date: ISODate; description: string; amount: number };
+  /* ---- the worksheets: bills before payments on the same day, one running balance */
+  type Ev = { kind: 'bill'; date: ISODate; bill: (typeof bills)[number] } | { kind: 'payment'; date: ISODate; payment: CalcPayment };
   const events: Ev[] = [
-    ...billsToDate.map<Ev>((b) => ({
-      kind: 'bill',
-      id: b.id,
-      date: b.submissionDate,
-      description: `Bill · ${monthLabel(b.serviceMonth)}`,
-      amount: afterDeduction(b),
-    })),
-    ...paymentsToDate.map<Ev>((p) => ({
-      kind: 'payment',
-      id: p.id,
-      date: p.paymentDate,
-      description: `Client payment · ${p.reference || 'Payment entry'}`,
-      amount: p.amount,
-    })),
-  ].sort((a, b) => a.date.localeCompare(b.date) || (a.kind === 'bill' ? -1 : 1));
-  let running = 0;
-  const eventBalance = new Map<string, number>();
-  const ledger: LedgerRow[] = events.map((e) => {
-    running += e.kind === 'bill' ? e.amount : -e.amount;
-    eventBalance.set(e.id, running);
-    return {
-      kind: e.kind,
-      id: e.id,
-      date: e.date,
-      description: e.description,
-      billed: e.kind === 'bill' ? e.amount : null,
-      received: e.kind === 'payment' ? e.amount : null,
-      balance: running,
-    };
-  });
+    ...billsToDate.map<Ev>((bill) => ({ kind: 'bill', date: bill.submissionDate, bill })),
+    ...paymentsToDate.map<Ev>((payment) => ({ kind: 'payment', date: payment.paymentDate, payment })),
+  ].sort((a, b) => a.date.localeCompare(b.date) || (a.kind === b.kind ? 0 : a.kind === 'bill' ? -1 : 1));
 
-  /* ---- registers */
-  const billRows: BillRow[] = billsToDate.map((b, i) => ({
-    ...b,
-    serviceFrom: `${b.serviceMonth}-01`,
-    serviceTo: monthEnd(`${b.serviceMonth}-01`),
-    serial: i + 1,
-    trackerBalance: eventBalance.get(b.id) ?? 0,
-  }));
-  const paymentRows: PaymentRow[] = paymentsToDate.map((p, i) => ({
-    ...p,
-    serial: i + 1,
-    trackerBalance: eventBalance.get(p.id) ?? 0,
-  }));
+  const run = { balance: 0, retention: 0, hold: 0 };
+  let billTotal = 0;
+  let paidTotal = 0;
+  const ledger: LedgerRow[] = [];
+  const billingRegister: BillingRegisterRow[] = [];
+  const paymentRegister: PaymentRegisterRow[] = [];
+  const empty = {
+    submission: null, month: null, from: null, to: null, fixed: null, variable: null, before: null, rate: null,
+    gst: null, afterGst: null, statutory: null, sd: null, penalty: null, withhold: null, deductions: null,
+    released: null, net: null, certified: null, short: null, paid: null, paymentDate: null,
+  } as const;
+  for (const e of events) {
+    if (e.kind === 'bill') {
+      const b = e.bill;
+      const net = netPayable(b);
+      run.balance += net;
+      run.retention += b.statutoryDeduction;
+      run.hold += b.withholdDeduction - b.withholdReleased;
+      billTotal += b.totalAmount;
+      ledger.push({
+        id: b.id, kind: 'bill', date: e.date, entry: 'Billing', category: b.category,
+        submission: b.submissionDate, month: b.serviceFrom, from: b.serviceFrom, to: b.serviceTo,
+        fixed: b.fixedCharge, variable: b.variableCharge, before: b.beforeGst, rate: b.gstRate, gst: b.gstAmount,
+        afterGst: b.totalAmount, statutory: b.statutoryDeduction, sd: b.sdDeduction, penalty: b.penaltyDeduction,
+        withhold: b.withholdDeduction, deductions: totalDeduction(b), released: b.withholdReleased, net,
+        certified: b.certifiedAmount, short: b.shortCertified, paid: null, paymentDate: null,
+        balance: run.balance, retention: run.retention, hold: run.hold, after: run.balance + run.retention + run.hold,
+      });
+      billingRegister.push({
+        id: b.id, date: e.date, entry: 'Billing', category: b.category, submission: b.submissionDate,
+        month: b.serviceFrom, from: b.serviceFrom, to: b.serviceTo, fixed: b.fixedCharge, variable: b.variableCharge,
+        before: b.beforeGst, rate: b.gstRate, gst: b.gstAmount, afterGst: b.totalAmount, balance: billTotal,
+      });
+    } else {
+      const p = e.payment;
+      run.balance -= p.amount;
+      paidTotal += p.amount;
+      ledger.push({
+        ...empty, id: p.id, kind: 'payment', date: e.date, entry: 'Payment', category: p.category,
+        paid: p.amount, paymentDate: p.paymentDate,
+        balance: run.balance, retention: run.retention, hold: run.hold, after: run.balance + run.retention + run.hold,
+      });
+      paymentRegister.push({ id: p.id, date: e.date, entry: 'Payment', paymentDate: p.paymentDate, paid: p.amount, total: paidTotal });
+    }
+  }
+
+  const billRows: BillRow[] = billsToDate.map((b, i) => ({ ...b, serial: i + 1, netPayable: netPayable(b) }));
+  const paymentRows: PaymentRow[] = paymentsToDate.map((p, i) => ({ ...p, serial: i + 1 }));
   const serialOf = new Map(billRows.map((b) => [b.id, b.serial]));
 
   /* ---- aging: receipts eat the oldest bills first, against the certified amount */
@@ -308,10 +375,10 @@ export function computePlant(
   /* ---- not submitted: months with no bill, valued at the latest bill */
   const unbilled: UnbilledRow[] = [];
   if (billsToDate.length) {
-    const seen = new Set(billsToDate.map((b) => b.serviceMonth));
+    const seen = new Set(billsToDate.map((b) => b.serviceFrom.slice(0, 7)));
     const latest = billsToDate[billsToDate.length - 1]!;
     const lastMonth = to.slice(0, 7);
-    for (let m = billsToDate[0]!.serviceMonth; m <= lastMonth; m = addMonths(`${m}-01`, 1).slice(0, 7)) {
+    for (let m = billsToDate[0]!.serviceFrom.slice(0, 7); m <= lastMonth; m = addMonths(`${m}-01`, 1).slice(0, 7)) {
       if (seen.has(m)) continue;
       unbilled.push({
         month: m,
@@ -330,7 +397,7 @@ export function computePlant(
       totalBilled: sum(periodBills, (b) => b.totalAmount),
       gstAmount: sum(periodBills, (b) => b.gstAmount),
       certified: sum(periodBills, (b) => b.certifiedAmount),
-      afterDeduction: pDebit,
+      netPayable: pDebit,
       received: pCredit,
       openingBalance,
       closingBalance: openingBalance + (pDebit - pCredit),
@@ -341,42 +408,19 @@ export function computePlant(
       totalBilled: sum(billsToDate, (b) => b.totalAmount),
       gstAmount: sum(billsToDate, (b) => b.gstAmount),
       received: credits,
-      afterDeduction: debits,
+      netPayable: debits,
       balanceBeforeRefundable: beforeRefundable,
-      sdHeld,
+      refundableHeld,
       withholdHeld,
       balance,
       billCount: billsToDate.length,
       receiptCount: paymentsToDate.length,
-      from: billsToDate[0] ? `${billsToDate[0].serviceMonth}-01` : null,
+      from: billsToDate[0]?.serviceFrom ?? null,
       firstSubmission: billsToDate[0]?.submissionDate ?? null,
     },
     aging,
-    gstRates: [...new Set(billsToDate.map((b) => Math.round(b.gstRate * 10000) / 100))],
+    gstRates: [...new Set(billsToDate.map((b) => Math.round(b.gstRate * 10000) / 100))].sort((a, b) => a - b),
   };
 
-  return {
-    totals,
-    ledger,
-    bills: billRows,
-    payments: paymentRows,
-    outstanding,
-    unbilled,
-    billTotals: {
-      fixedCharge: sum(billsToDate, (b) => b.fixedCharge),
-      variableCharge: sum(billsToDate, (b) => b.variableCharge),
-      beforeGst: sum(billsToDate, (b) => b.beforeGst),
-      gstAmount: totals.upToDate.gstAmount,
-      totalAmount: totals.upToDate.totalBilled,
-      sdDeduction: sdHeld,
-      penaltyDeduction: sum(billsToDate, (b) => b.penaltyDeduction),
-      withholdDeduction: sum(billsToDate, (b) => b.withholdDeduction),
-      withholdReleased: sum(billsToDate, (b) => b.withholdReleased),
-      statutoryDeduction: sum(billsToDate, (b) => b.statutoryDeduction),
-      otherDeduction: sum(billsToDate, (b) => b.otherDeduction),
-      certifiedAmount: certified,
-      balance,
-    },
-    paymentTotals: { amount: credits, balance },
-  };
+  return { totals, ledger, billingRegister, paymentRegister, bills: billRows, payments: paymentRows, outstanding, unbilled };
 }

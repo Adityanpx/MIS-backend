@@ -23,10 +23,16 @@ export const AGING_BUCKETS = [
 const money = z.coerce.number().min(0).max(999_999_999_999.99);
 const optMoney = money.optional();
 
+/** Bill / payment category (the tracker's dropdown). */
+export const OM_CATEGORIES = ['O&M', 'PV', 'SD-CLAIM'] as const;
+export const omCategory = z.enum(OM_CATEGORIES);
+
 export const omBillCreateBody = z.object({
   plantId: uuid,
-  /** Service month in YYYY-MM format. */
-  serviceMonth: z.string().regex(/^\d{4}-\d{2}$/, 'Use YYYY-MM'),
+  category: omCategory.default('O&M'),
+  /** The service period the bill covers. The billing month is the month of serviceFrom. */
+  serviceFrom: isoDate,
+  serviceTo: isoDate,
   submissionDate: isoDate,
   fixedCharge: money,
   variableCharge: money,
@@ -38,15 +44,18 @@ export const omBillCreateBody = z.object({
   withholdReleased: optMoney.default(0),
   statutoryDeduction: optMoney.default(0),
   otherDeduction: optMoney.default(0),
+  /** Net payable the client did not certify (Short Certified Amount). */
+  shortCertified: optMoney.default(0),
   notes: z.string().trim().max(1000).optional(),
-}).strict();
+}).strict().refine((b) => b.serviceTo >= b.serviceFrom, { message: 'Service To must not be before Service From', path: ['serviceTo'] });
 
-export const omBillPatchBody = omBillCreateBody.omit({ plantId: true }).partial().strict();
+export const omBillPatchBody = omBillCreateBody.innerType().omit({ plantId: true }).partial().strict();
 
 /* ------------------------------------------------------------------ payment */
 
 export const omPaymentCreateBody = z.object({
   plantId: uuid,
+  category: omCategory.default('O&M'),
   paymentDate: isoDate,
   amount: money,
   reference: z.string().trim().max(200).optional(),

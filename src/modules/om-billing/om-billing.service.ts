@@ -3,12 +3,12 @@ import type { z } from 'zod';
 import { many, maybeOne, one } from '../../db/sql';
 import { withTenant } from '../../db/tenant';
 import { tenantTx } from '../../lib/context';
-import { notFound } from '../../lib/errors';
+import { badRequest, notFound } from '../../lib/errors';
 import type { RequestMeta } from '../../lib/request-meta';
 import type { ClientCtx } from '../../types/express';
 import { clientActor, diff, writeAudit } from '../audit/audit.service';
 import { todayIST } from '../../lib/dates';
-import { computePlant, emptyAging, type CalcBill, type CalcPayment, type PlantBillingResult, type PlantTotals } from './om-billing.calc';
+import { certifiedOf, computePlant, emptyAging, type CalcBill, type CalcPayment, type OmCategory, type PlantBillingResult, type PlantTotals } from './om-billing.calc';
 import { DEFAULT_DUE_DAYS, type omBillCreateBody, type omBillPatchBody, type omPaymentCreateBody, type omPaymentPatchBody } from '../../shared/schemas/om-billing';
 
 type Ctx = ClientCtx;
@@ -26,7 +26,8 @@ function addDays(iso: string, n: number): string {
 /* ------------------------------------------------------------------ column aliases */
 
 const BILL_COLS = `
-  id, plant_id AS "plantId", service_month AS "serviceMonth",
+  id, plant_id AS "plantId", category, service_month AS "serviceMonth",
+  service_from AS "serviceFrom", service_to AS "serviceTo",
   submission_date AS "submissionDate", due_date AS "dueDate",
   fixed_charge AS "fixedCharge", variable_charge AS "variableCharge",
   before_gst AS "beforeGst", gst_rate AS "gstRate", gst_amount AS "gstAmount",
@@ -34,11 +35,11 @@ const BILL_COLS = `
   penalty_deduction AS "penaltyDeduction", sd_deduction AS "sdDeduction",
   withhold_deduction AS "withholdDeduction", withhold_released AS "withholdReleased",
   statutory_deduction AS "statutoryDeduction", other_deduction AS "otherDeduction",
-  certified_amount AS "certifiedAmount",
+  short_certified AS "shortCertified", certified_amount AS "certifiedAmount",
   notes, created_at AS "createdAt", updated_at AS "updatedAt"`;
 
 const PAYMENT_COLS = `
-  id, plant_id AS "plantId",
+  id, plant_id AS "plantId", category,
   payment_date AS "paymentDate", amount, reference, notes,
   created_at AS "createdAt", updated_at AS "updatedAt"`;
 
@@ -87,30 +88,29 @@ export async function createBill(ctx: Ctx, b: z.infer<typeof omBillCreateBody>, 
   const beforeGst = b.fixedCharge + b.variableCharge;
   const gstAmount = Math.round(beforeGst * b.gstRate * 100) / 100;
   const totalAmount = beforeGst + gstAmount;
-  const certifiedAmount =
-    totalAmount
-    - (b.sdDeduction ?? 0)
-    - (b.penaltyDeduction ?? 0)
-    - (b.withholdDeduction ?? 0)
-    - (b.statutoryDeduction ?? 0)
-    - (b.otherDeduction ?? 0)
-    + (b.withholdReleased ?? 0);
+  const parts = {
+    statutoryDeduction: b.statutoryDeduction ?? 0, sdDeduction: b.sdDeduction ?? 0, penaltyDeduction: b.penaltyDeduction ?? 0,
+    withholdDeduction: b.withholdDeduction ?? 0, otherDeduction: b.otherDeduction ?? 0,
+    withholdReleased: b.withholdReleased ?? 0, shortCertified: b.shortCertified ?? 0,
+  };
+  const certifiedAmount = certifiedOf({ totalAmount, ...parts } as CalcBill);
   const dueDate = addDays(b.submissionDate, DEFAULT_DUE_DAYS);
+  const serviceMonth = b.serviceFrom.slice(0, 7);
 
   return withTenant(T(ctx), async (tx) => {
     await tx.query(
       `INSERT INTO app.om_bills (
-        id, tenant_id, plant_id, service_month, submission_date, due_date,
+        id, tenant_id, plant_id, category, service_month, service_from, service_to, submission_date, due_date,
         fixed_charge, variable_charge, before_gst, gst_rate, gst_amount, total_amount,
         penalty_deduction, sd_deduction, withhold_deduction, withhold_released,
-        statutory_deduction, other_deduction, certified_amount,
+        statutory_deduction, other_deduction, short_certified, certified_amount,
         notes, created_by)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)`,
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25)`,
       [
-        id, ctx.tenantId, b.plantId, b.serviceMonth, b.submissionDate, dueDate,
+        id, ctx.tenantId, b.plantId, b.category, serviceMonth, b.serviceFrom, b.serviceTo, b.submissionDate, dueDate,
         b.fixedCharge, b.variableCharge, beforeGst, b.gstRate, gstAmount, totalAmount,
-        b.penaltyDeduction ?? 0, b.sdDeduction ?? 0, b.withholdDeduction ?? 0, b.withholdReleased ?? 0,
-        b.statutoryDeduction ?? 0, b.otherDeduction ?? 0, certifiedAmount,
+        parts.penaltyDeduction, parts.sdDeduction, parts.withholdDeduction, parts.withholdReleased,
+        parts.statutoryDeduction, parts.otherDeduction, parts.shortCertified, certifiedAmount,
         b.notes ?? null, ctx.userId,
       ],
     );
@@ -128,35 +128,43 @@ export async function patchBill(ctx: Ctx, id: string, patch: z.infer<typeof omBi
     if (!before) throw notFound('Bill');
 
     // Recompute amounts from updated fields
-    const fixed = patch.fixedCharge ?? (before.fixedCharge as number);
-    const variable = patch.variableCharge ?? (before.variableCharge as number);
-    const rate = patch.gstRate ?? (before.gstRate as number);
+    const n = (k: string) => Number(before[k] ?? 0);
+    const fixed = patch.fixedCharge ?? n('fixedCharge');
+    const variable = patch.variableCharge ?? n('variableCharge');
+    const rate = patch.gstRate ?? n('gstRate');
     const beforeGst = fixed + variable;
     const gstAmount = Math.round(beforeGst * rate * 100) / 100;
     const totalAmount = beforeGst + gstAmount;
-    const sd = patch.sdDeduction ?? (before.sdDeduction as number);
-    const penalty = patch.penaltyDeduction ?? (before.penaltyDeduction as number);
-    const withhold = patch.withholdDeduction ?? (before.withholdDeduction as number);
-    const released = patch.withholdReleased ?? (before.withholdReleased as number);
-    const statutory = patch.statutoryDeduction ?? (before.statutoryDeduction as number);
-    const other = patch.otherDeduction ?? (before.otherDeduction as number);
-    const certifiedAmount = totalAmount - sd - penalty - withhold - statutory - other + released;
-    const submissionDate = patch.submissionDate ?? (before.submissionDate as string);
+    const parts = {
+      sdDeduction: patch.sdDeduction ?? n('sdDeduction'),
+      penaltyDeduction: patch.penaltyDeduction ?? n('penaltyDeduction'),
+      withholdDeduction: patch.withholdDeduction ?? n('withholdDeduction'),
+      withholdReleased: patch.withholdReleased ?? n('withholdReleased'),
+      statutoryDeduction: patch.statutoryDeduction ?? n('statutoryDeduction'),
+      otherDeduction: patch.otherDeduction ?? n('otherDeduction'),
+      shortCertified: patch.shortCertified ?? n('shortCertified'),
+    };
+    const certifiedAmount = certifiedOf({ totalAmount, ...parts } as CalcBill);
+    const submissionDate = patch.submissionDate ?? toDay(before.submissionDate);
     const dueDate = addDays(submissionDate, DEFAULT_DUE_DAYS);
+    const serviceFrom = patch.serviceFrom ?? toDay(before.serviceFrom);
+    const serviceTo = patch.serviceTo ?? toDay(before.serviceTo);
+    if (serviceTo < serviceFrom) throw badRequest('INVALID_RANGE', 'Service To must not be before Service From');
 
     await tx.query(
       `UPDATE app.om_bills SET
-        service_month = $3, submission_date = $4, due_date = $5,
-        fixed_charge = $6, variable_charge = $7, before_gst = $8, gst_rate = $9, gst_amount = $10, total_amount = $11,
-        penalty_deduction = $12, sd_deduction = $13, withhold_deduction = $14, withhold_released = $15,
-        statutory_deduction = $16, other_deduction = $17, certified_amount = $18,
-        notes = $19, updated_at = now()
+        category = $3, service_month = $4, service_from = $5, service_to = $6, submission_date = $7, due_date = $8,
+        fixed_charge = $9, variable_charge = $10, before_gst = $11, gst_rate = $12, gst_amount = $13, total_amount = $14,
+        penalty_deduction = $15, sd_deduction = $16, withhold_deduction = $17, withhold_released = $18,
+        statutory_deduction = $19, other_deduction = $20, short_certified = $21, certified_amount = $22,
+        notes = $23, updated_at = now()
        WHERE tenant_id = $1 AND id = $2`,
       [
         ctx.tenantId, id,
-        patch.serviceMonth ?? before.serviceMonth, submissionDate, dueDate,
+        patch.category ?? before.category, serviceFrom.slice(0, 7), serviceFrom, serviceTo, submissionDate, dueDate,
         fixed, variable, beforeGst, rate, gstAmount, totalAmount,
-        penalty, sd, withhold, released, statutory, other, certifiedAmount,
+        parts.penaltyDeduction, parts.sdDeduction, parts.withholdDeduction, parts.withholdReleased,
+        parts.statutoryDeduction, parts.otherDeduction, parts.shortCertified, certifiedAmount,
         patch.notes !== undefined ? (patch.notes ?? null) : before.notes,
       ],
     );
@@ -204,9 +212,9 @@ export async function createPayment(ctx: Ctx, b: z.infer<typeof omPaymentCreateB
   const id = randomUUID();
   return withTenant(T(ctx), async (tx) => {
     await tx.query(
-      `INSERT INTO app.om_payments (id, tenant_id, plant_id, payment_date, amount, reference, notes, created_by)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
-      [id, ctx.tenantId, b.plantId, b.paymentDate, b.amount, b.reference ?? null, b.notes ?? null, ctx.userId],
+      `INSERT INTO app.om_payments (id, tenant_id, plant_id, category, payment_date, amount, reference, notes, created_by)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+      [id, ctx.tenantId, b.plantId, b.category, b.paymentDate, b.amount, b.reference ?? null, b.notes ?? null, ctx.userId],
     );
     await writeAudit(tx, clientActor(ctx), {
       action: 'om_payment.create', entity: 'om_payment', entityId: id, after: b,
@@ -222,14 +230,15 @@ export async function patchPayment(ctx: Ctx, id: string, patch: z.infer<typeof o
     if (!before) throw notFound('Payment');
     await tx.query(
       `UPDATE app.om_payments SET
-        payment_date = $3, amount = $4, reference = $5, notes = $6, updated_at = now()
+        payment_date = $3, amount = $4, reference = $5, notes = $6, category = $7, updated_at = now()
        WHERE tenant_id = $1 AND id = $2`,
       [
         ctx.tenantId, id,
-        patch.paymentDate ?? before.paymentDate,
+        patch.paymentDate ?? toDay(before.paymentDate),
         patch.amount ?? before.amount,
         patch.reference !== undefined ? (patch.reference ?? null) : before.reference,
         patch.notes !== undefined ? (patch.notes ?? null) : before.notes,
+        patch.category ?? before.category,
       ],
     );
     const after = await one<Record<string, unknown>>(tx,
@@ -254,7 +263,7 @@ export interface OmSummaryResult {
     totalBilled: number;
     gstAmount: number;
     certified: number;
-    afterDeduction: number;
+    netPayable: number;
     received: number;
     openingBalance: number;
     closingBalance: number;
@@ -267,9 +276,9 @@ export interface OmSummaryResult {
     totalBilled: number;
     gstAmount: number;
     received: number;
-    afterDeduction: number;
+    netPayable: number;
     balanceBeforeRefundable: number;
-    sdHeld: number;
+    refundableHeld: number;
     withholdHeld: number;
     balanceIncludingRefundable: number;
     billCount: number;
@@ -348,7 +357,10 @@ async function loadPlants(ctx: Ctx, q: BillingQuery): Promise<OmDetailResult> {
     const bills: CalcBill[] = billRows.map((r) => ({
       id: String(r.id),
       plantId: String(r.plantId),
+      category: String(r.category) as OmCategory,
       serviceMonth: String(r.serviceMonth),
+      serviceFrom: toDay(r.serviceFrom),
+      serviceTo: toDay(r.serviceTo),
       submissionDate: toDay(r.submissionDate),
       dueDate: toDay(r.dueDate),
       fixedCharge: toNum(r.fixedCharge),
@@ -363,12 +375,14 @@ async function loadPlants(ctx: Ctx, q: BillingQuery): Promise<OmDetailResult> {
       withholdReleased: toNum(r.withholdReleased),
       statutoryDeduction: toNum(r.statutoryDeduction),
       otherDeduction: toNum(r.otherDeduction),
+      shortCertified: toNum(r.shortCertified),
       certifiedAmount: toNum(r.certifiedAmount),
       notes: toText(r.notes),
     }));
     const pays: CalcPayment[] = payRows.map((r) => ({
       id: String(r.id),
       plantId: String(r.plantId),
+      category: String(r.category) as OmCategory,
       paymentDate: toDay(r.paymentDate),
       amount: toNum(r.amount),
       reference: toText(r.reference),
@@ -419,7 +433,7 @@ export async function getSummary(ctx: Ctx, q: BillingQuery): Promise<OmSummaryRe
       totalBilled: add((t) => t.period.totalBilled),
       gstAmount: add((t) => t.period.gstAmount),
       certified: add((t) => t.period.certified),
-      afterDeduction: add((t) => t.period.afterDeduction),
+      netPayable: add((t) => t.period.netPayable),
       received: add((t) => t.period.received),
       openingBalance: add((t) => t.period.openingBalance),
       closingBalance: add((t) => t.period.closingBalance),
@@ -431,9 +445,9 @@ export async function getSummary(ctx: Ctx, q: BillingQuery): Promise<OmSummaryRe
       totalBilled: add((t) => t.upToDate.totalBilled),
       gstAmount: add((t) => t.upToDate.gstAmount),
       received: add((t) => t.upToDate.received),
-      afterDeduction: add((t) => t.upToDate.afterDeduction),
+      netPayable: add((t) => t.upToDate.netPayable),
       balanceBeforeRefundable: add((t) => t.upToDate.balanceBeforeRefundable),
-      sdHeld: add((t) => t.upToDate.sdHeld),
+      refundableHeld: add((t) => t.upToDate.refundableHeld),
       withholdHeld: add((t) => t.upToDate.withholdHeld),
       balanceIncludingRefundable: add((t) => t.upToDate.balance),
       billCount: add((t) => t.upToDate.billCount),
@@ -476,7 +490,7 @@ export async function getLedger(
           'bill' AS type,
           b.submission_date AS d,
           'Bill for ' || b.service_month AS description,
-          (b.total_amount - b.penalty_deduction)::text AS billed,
+          (b.total_amount - (b.statutory_deduction + b.sd_deduction + b.penalty_deduction + b.withhold_deduction + b.other_deduction) + b.withhold_released)::text AS billed,
           NULL AS received,
           p.name AS plant_name
         FROM app.om_bills b JOIN app.plants p ON p.id = b.plant_id AND p.tenant_id = b.tenant_id
