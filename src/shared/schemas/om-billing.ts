@@ -34,6 +34,8 @@ export const omBillCreateBody = z.object({
   serviceFrom: isoDate,
   serviceTo: isoDate,
   submissionDate: isoDate,
+  /** Days after submission the payment falls due (default 45). The due date is submission + dueDays. */
+  dueDays: z.coerce.number().int().min(0).max(3650).optional(),
   fixedCharge: money,
   variableCharge: money,
   /** GST rate as a decimal, e.g. 0.18 for 18%. */

@@ -94,7 +94,7 @@ export async function createBill(ctx: Ctx, b: z.infer<typeof omBillCreateBody>, 
     withholdReleased: b.withholdReleased ?? 0, shortCertified: b.shortCertified ?? 0,
   };
   const certifiedAmount = certifiedOf({ totalAmount, ...parts } as CalcBill);
-  const dueDate = addDays(b.submissionDate, DEFAULT_DUE_DAYS);
+  const dueDate = addDays(b.submissionDate, b.dueDays ?? DEFAULT_DUE_DAYS);
   const serviceMonth = b.serviceFrom.slice(0, 7);
 
   return withTenant(T(ctx), async (tx) => {
@@ -146,7 +146,9 @@ export async function patchBill(ctx: Ctx, id: string, patch: z.infer<typeof omBi
     };
     const certifiedAmount = certifiedOf({ totalAmount, ...parts } as CalcBill);
     const submissionDate = patch.submissionDate ?? toDay(before.submissionDate);
-    const dueDate = addDays(submissionDate, DEFAULT_DUE_DAYS);
+    // keep the bill's own payment term unless a new one is given
+    const oldTerm = Math.round((Date.parse(`${toDay(before.dueDate)}T00:00:00Z`) - Date.parse(`${toDay(before.submissionDate)}T00:00:00Z`)) / 86_400_000);
+    const dueDate = addDays(submissionDate, patch.dueDays ?? (Number.isFinite(oldTerm) ? oldTerm : DEFAULT_DUE_DAYS));
     const serviceFrom = patch.serviceFrom ?? toDay(before.serviceFrom);
     const serviceTo = patch.serviceTo ?? toDay(before.serviceTo);
     if (serviceTo < serviceFrom) throw badRequest('INVALID_RANGE', 'Service To must not be before Service From');
