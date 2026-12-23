@@ -65,11 +65,17 @@ const labParams = (b: Bundle, side: 'inlet' | 'outlet'): ParamDef[] =>
 const limitText = (min: number | null | undefined, max: number | null | undefined) =>
   [min != null ? `≥ ${min}` : null, max != null ? `≤ ${max}` : null].filter(Boolean).join(' · ') || null;
 
-/** The contracted "standard quantity per day" billed against a parameter, on the window's last day. */
+/**
+ * The daily standard of a parameter on the window's last day: the contracted "standard quantity per day"
+ * when the parameter is billed (BGE), otherwise the standard set on the parameter itself in Plant settings
+ * (electricity, DG, chemicals, ...) - so every card that has a standard shows it.
+ */
 function contractStandardOf(b: Bundle, code: string, w: Win): number | null {
   const year = b.settings.contractYears.find((y) => w.to >= y.start && w.to <= y.end);
   const c = year?.components.find((x) => x.paramCode === code);
-  return c ? (c.actualStdQtyPerDay ?? c.stdQtyPerDay) : null;
+  if (c) return c.actualStdQtyPerDay ?? c.stdQtyPerDay;
+  const p = b.settings.params.find((x) => x.code === code);
+  return (p ? standardAt(p, w.to, b.settings.primaryStandard)?.std : null) ?? null;
 }
 
 /** Day-level stats of a SUM parameter: its period total plus the daily Standard/Average/Minimum/Maximum/Limit-reached. */
