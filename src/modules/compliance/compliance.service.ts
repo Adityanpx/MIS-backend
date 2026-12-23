@@ -35,11 +35,11 @@ export async function listComplianceAcross(ctx: Ctx, plantIds?: string[]) {
       const ids = Object.keys(ctx.plantRoles);
       if (ids.length === 0) return [];
       params.push(ids);
-      where += ` AND r.plant_id = ANY(${params.length})`;
+      where += ` AND r.plant_id = ANY($${params.length})`;
     }
     if (plantIds) {
       params.push(plantIds);
-      where += ` AND r.plant_id = ANY(${params.length})`;
+      where += ` AND r.plant_id = ANY($${params.length})`;
     }
     return many(tx, `
       SELECT r.id, r.kind, r.document, r.code_base AS "codeBase", r.code_no AS "codeNo", r.copy_type AS "copyType",
