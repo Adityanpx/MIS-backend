@@ -3,7 +3,7 @@ import { computePlant, type CalcBill, type CalcPayment } from '../../src/modules
 /**
  * The client's own tracker (O&M BILLING & PAYMENT TRACKER.xlsx, ACCOUNT LEDGER sheet), STP-120:
  * 20 monthly bills April 2025 … November 2026 (submitted on the 5th of the next month) and 3 lump-sum payments.
- * Statutory 4% and SD/Retain 5% of the amount before GST; April 2025 carries ₹5,00,000 penalty and ₹2,00,000 withhold,
+ * Statutory 4% and SD/Retain 5% (only the SD/Retain 5% is the refundable column) of the amount before GST; April 2025 carries ₹5,00,000 penalty and ₹2,00,000 withhold,
  * the withhold is released with the October 2025 bill. The expected figures are the workbook's and the dashboard's.
  */
 const addMonth = (ym: string, n: number): string => {
@@ -81,14 +81,14 @@ describe('O&M billing (the client tracker and revised dashboard rules)', () => {
     const r = computePlant(BILLS, PAYMENTS, undefined, '2026-12-31');
     // workbook rows 7, 8, 9 (payment), 10 … 29
     expect(r.ledger.map((l) => [l.entry, l.balance, l.retention, l.hold, l.after]).slice(0, 4)).toEqual([
-      ['Billing', 2_788_000, 128_000, 200_000, 3_116_000],
-      ['Billing', 6_276_000, 256_000, 200_000, 6_732_000],
-      ['Payment', 1_776_000, 256_000, 200_000, 2_232_000],
-      ['Billing', 5_264_000, 384_000, 200_000, 5_848_000],
+      ['Billing', 2_788_000, 160_000, 200_000, 3_148_000],
+      ['Billing', 6_276_000, 320_000, 200_000, 6_796_000],
+      ['Payment', 1_776_000, 320_000, 200_000, 2_296_000],
+      ['Billing', 5_264_000, 480_000, 200_000, 5_944_000],
     ]);
     const last = r.ledger[r.ledger.length - 1]!;
     expect(r.ledger).toHaveLength(23);
-    expect([last.balance, last.retention, last.hold, last.after]).toEqual([5_748_000, 2_688_000, 0, 8_436_000]);
+    expect([last.balance, last.retention, last.hold, last.after]).toEqual([5_748_000, 3_360_000, 0, 9_108_000]);
     // the October 2025 bill releases the withhold: hold falls from 200,000 to 0
     expect(r.ledger.find((l) => l.id === 'b6')!.hold).toBe(0);
     // payment rows carry only the payment columns
@@ -122,9 +122,9 @@ describe('O&M billing (the client tracker and revised dashboard rules)', () => {
       received: 24_500_000,
       netPayable: 60_976_000,
       balanceBeforeRefundable: 36_476_000,
-      refundableHeld: 2_256_000,
+      refundableHeld: 2_820_000,
       withholdHeld: 0,
-      balance: 38_732_000,
+      balance: 39_296_000,
       billCount: 17,
       receiptCount: 2,
       from: '2025-04-01',
@@ -132,7 +132,7 @@ describe('O&M billing (the client tracker and revised dashboard rules)', () => {
     expect(r.totals.gstRates).toEqual([18]);
     // the worksheets run to the period end only: the 11-12-2026 payment and the later bills are not shown
     expect(r.ledger).toHaveLength(19);
-    expect(r.ledger[r.ledger.length - 1]!.after).toBe(38_732_000);
+    expect(r.ledger[r.ledger.length - 1]!.after).toBe(39_296_000);
   });
 
   it('aging at 30-09-2026: receipts clear the oldest certified amounts first (client screenshot)', () => {

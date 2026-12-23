@@ -8,7 +8,7 @@
  *   - Certified       = net payable − short certified                        (Excel: U, V)
  *   - ONE running balance per plant: every bill adds its net payable, every payment subtracts its amount
  *       Balance Before Refundable = Σ net payable − Σ paid                   (Excel: Y)
- *       SD/Retain Refundable      = Σ statutory deduction                    (Excel: AA, which adds column N)
+ *       SD/Retain Refundable      = Σ SD/Retain deduction (5%)               (Excel: AA, which adds column O)
  *       Withhold Refundable       = Σ (withhold − withhold released)         (Excel: AB)
  *       Balance After Refundable  = the three added                          (Excel: AC)
  *   - Payments are lump sums on the account, never tied to one bill. For AGING only, receipts are applied to the
@@ -83,7 +83,7 @@ export interface PlantTotals {
     received: number;
     netPayable: number;
     balanceBeforeRefundable: number;
-    /** Refundable amount pending with the client (Σ statutory deduction). */
+    /** Refundable amount pending with the client (Σ SD/Retain deduction). */
     refundableHeld: number;
     withholdHeld: number;
     balance: number;
@@ -278,7 +278,7 @@ export function computePlant(
   const credits = sum(paymentsToDate, (p) => p.amount);
   const debits = sum(billsToDate, netPayable);
   const beforeRefundable = debits - credits;
-  const refundableHeld = sum(billsToDate, (b) => b.statutoryDeduction);
+  const refundableHeld = sum(billsToDate, (b) => b.sdDeduction);
   const withholdHeld = sum(billsToDate, (b) => b.withholdDeduction) - sum(billsToDate, (b) => b.withholdReleased);
   const balance = beforeRefundable + refundableHeld + withholdHeld;
 
@@ -305,7 +305,7 @@ export function computePlant(
       const b = e.bill;
       const net = netPayable(b);
       run.balance += net;
-      run.retention += b.statutoryDeduction;
+      run.retention += b.sdDeduction;
       run.hold += b.withholdDeduction - b.withholdReleased;
       billTotal += b.totalAmount;
       ledger.push({
