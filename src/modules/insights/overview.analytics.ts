@@ -464,6 +464,8 @@ export interface PlantDailyCol {
   key: string;
   header: string;
   decimals: number;
+  /** Show the value in red when it is above / below the row's `standard` cell. */
+  flag?: 'above' | 'below';
 }
 export interface PlantDailyFoot {
   label: string;
@@ -554,8 +556,10 @@ export async function plantDaily(
   if (o.kind === 'quality') {
     const p = paramDef(b, o.code);
     if (!p) return null;
+    const st = standardAt(p, w.to, b.settings.primaryStandard);
+    const limit = st?.max ?? st?.min ?? null;
     const rows = allDays.map(
-      (d) => ({ date: d, value: dayValue(b.data, b.derived, p.code, d) }) as Record<string, Cell>,
+      (d) => ({ date: d, standard: limit, value: dayValue(b.data, b.derived, p.code, d) }) as Record<string, Cell>,
     );
     const vals = nums(series(b, p.code, w));
     const { avg, min, max } = statsOf(vals);
@@ -568,7 +572,15 @@ export async function plantDaily(
       ...base,
       title: p.shortName ?? p.name.replace(/^(Inlet|Outlet) /, ''),
       unit: p.unit,
-      columns: [{ key: 'value', header: `Value (${p.unit})`, decimals: p.decimals }],
+      columns: [
+        { key: 'standard', header: `Standard Values${p.unit ? ` (${p.unit})` : ''}`, decimals: p.decimals },
+        {
+          key: 'value',
+          header: `Actual value${p.unit ? ` (${p.unit})` : ''}`,
+          decimals: p.decimals,
+          flag: st?.max != null ? 'above' : 'below',
+        },
+      ],
       rows,
       footer: [
         foot('Average', avg, p.unit),
@@ -628,6 +640,7 @@ export async function plantDaily(
           date: d,
           total: valueAt(c.strengths, d) ?? null,
           vacant: dayValue(b.data, b.derived, c.vacantCode, d),
+          present: dayValue(b.data, b.derived, c.presentCode, d),
           leave: dayValue(b.data, b.derived, c.leaveCode, d),
           absent: b.derived.get(d)?.absent[c.code] ?? null,
         }) as Record<string, Cell>,
@@ -644,6 +657,7 @@ export async function plantDaily(
       columns: [
         { key: 'total', header: 'Total', decimals: 0 },
         { key: 'vacant', header: 'Vacant', decimals: 0 },
+        { key: 'present', header: 'Present', decimals: 0 },
         { key: 'leave', header: 'On-Leave', decimals: 0 },
         { key: 'absent', header: 'Absent', decimals: 0 },
       ],
@@ -657,6 +671,11 @@ export async function plantDaily(
         foot(
           'Average Vacant',
           avgCol((d) => dayValue(b.data, b.derived, c.vacantCode, d)),
+          'Nos',
+        ),
+        foot(
+          'Average Present',
+          avgCol((d) => dayValue(b.data, b.derived, c.presentCode, d)),
           'Nos',
         ),
         foot(
@@ -677,7 +696,12 @@ export async function plantDaily(
     const i = b.settings.safety.find((x) => x.code === o.code);
     if (!i) return null;
     const rows = allDays.map(
-      (d) => ({ date: d, value: dayValue(b.data, b.derived, i.availableCode, d) }) as Record<string, Cell>,
+      (d) =>
+        ({
+          date: d,
+          standard: valueAt(i.required, d) ?? null,
+          value: dayValue(b.data, b.derived, i.availableCode, d),
+        }) as Record<string, Cell>,
     );
     const vals = nums(series(b, i.availableCode, w));
     const { avg, min, max } = statsOf(vals);
@@ -685,10 +709,13 @@ export async function plantDaily(
       ...base,
       title: i.name,
       unit: 'Nos',
-      columns: [{ key: 'value', header: 'Available (Nos)', decimals: 0 }],
+      columns: [
+        { key: 'standard', header: 'Required (Nos)', decimals: 0 },
+        { key: 'value', header: 'Available (Nos)', decimals: 0, flag: 'below' },
+      ],
       rows,
       footer: [
-        foot('Standard', valueAt(i.required, w.to) ?? null, 'Nos'),
+        foot('Required', valueAt(i.required, w.to) ?? null, 'Nos'),
         foot('Average', avg, 'Nos'),
         foot('Minimum', min, 'Nos'),
         foot('Maximum', max, 'Nos'),
