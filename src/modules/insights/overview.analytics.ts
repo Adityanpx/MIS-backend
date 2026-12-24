@@ -923,7 +923,7 @@ function expenseTable(b: Bundle, w: Win): DetailTable | null {
   });
   return {
     key: 'expense',
-    title: "Today's Expense Amount",
+    title: 'Expense Amount',
     columns: [
       { key: 'date', header: 'Date' },
       { key: 'v', header: 'Amount (₹)' },
