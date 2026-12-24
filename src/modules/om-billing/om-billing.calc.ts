@@ -45,9 +45,10 @@ export interface CalcBill {
   withholdReleased: number;
   statutoryDeduction: number;
   otherDeduction: number;
+  /** Worked out by computePlant (net payable − certified); whatever is stored is ignored. */
   shortCertified: number;
-  /** Recomputed from the parts by computePlant; whatever is stored is ignored. */
-  certifiedAmount: number;
+  /** What the client certified; null = not certified yet. */
+  certifiedAmount: number | null;
   notes: string | null;
 }
 
@@ -189,7 +190,7 @@ export interface OutstandingRow {
   serviceMonth: string;
   submissionDate: ISODate;
   dueDate: ISODate;
-  certifiedAmount: number;
+  certifiedAmount: number | null;
   outstanding: number;
   /** Days past the due date at the period end; negative = not yet due. */
   daysOverdue: number;
@@ -225,7 +226,9 @@ const sum = <T>(xs: T[], f: (x: T) => number) => xs.reduce((a, x) => a + f(x), 0
 export const totalDeduction = (b: CalcBill) =>
   b.statutoryDeduction + b.sdDeduction + b.penaltyDeduction + b.withholdDeduction + b.otherDeduction;
 export const netPayable = (b: CalcBill) => b.totalAmount - totalDeduction(b) + b.withholdReleased;
-export const certifiedOf = (b: CalcBill) => netPayable(b) - b.shortCertified;
+/** Net payable the client did not certify; nothing is short until the client has certified the bill. */
+export const shortCertifiedOf = (b: CalcBill) =>
+  b.certifiedAmount === null ? 0 : Math.round((netPayable(b) - b.certifiedAmount) * 100) / 100;
 
 export function emptyAging(): PlantTotals['aging'] {
   return {
@@ -255,7 +258,7 @@ export function computePlant(
   to: ISODate,
 ): PlantBillingResult {
   const byDate = <T>(key: (x: T) => string) => (a: T, b: T) => key(a).localeCompare(key(b));
-  const bills = allBills.map((b) => ({ ...b, certifiedAmount: certifiedOf(b) }));
+  const bills = allBills.map((b) => ({ ...b, shortCertified: shortCertifiedOf(b) }));
   const billsToDate = bills.filter((b) => b.submissionDate <= to).sort(byDate((b) => b.submissionDate));
   const paymentsToDate = allPayments.filter((p) => p.paymentDate <= to).sort(byDate((p) => p.paymentDate));
   const periodBills = billsToDate.filter((b) => !from || b.submissionDate >= from);
@@ -339,12 +342,12 @@ export function computePlant(
   const paymentRows: PaymentRow[] = paymentsToDate.map((p, i) => ({ ...p, serial: i + 1 }));
   const serialOf = new Map(billRows.map((b) => [b.id, b.serial]));
 
-  /* ---- aging: receipts eat the oldest bills first, against the certified amount */
+  /* ---- aging: receipts eat the oldest bills first, against the certified amount (net payable until certified) */
   let pool = credits;
   const outstanding: OutstandingRow[] = [];
   const aging = emptyAging();
   for (const b of billsToDate) {
-    let open = Math.max(0, b.certifiedAmount);
+    let open = Math.max(0, b.certifiedAmount ?? netPayable(b));
     const applied = Math.min(open, pool);
     open -= applied;
     pool -= applied;
@@ -396,7 +399,7 @@ export function computePlant(
     period: {
       totalBilled: sum(periodBills, (b) => b.totalAmount),
       gstAmount: sum(periodBills, (b) => b.gstAmount),
-      certified: sum(periodBills, (b) => b.certifiedAmount),
+      certified: sum(periodBills, (b) => b.certifiedAmount ?? 0),
       netPayable: pDebit,
       received: pCredit,
       openingBalance,

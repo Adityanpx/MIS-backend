@@ -46,8 +46,8 @@ export const omBillCreateBody = z.object({
   withholdReleased: optMoney.default(0),
   statutoryDeduction: optMoney.default(0),
   otherDeduction: optMoney.default(0),
-  /** Net payable the client did not certify (Short Certified Amount). */
-  shortCertified: optMoney.default(0),
+  /** What the client certified, as typed; null / absent = not certified yet. Short certified is worked out from it. */
+  certifiedAmount: money.nullable().optional(),
   notes: z.string().trim().max(1000).optional(),
 }).strict().refine((b) => b.serviceTo >= b.serviceFrom, { message: 'Service To must not be before Service From', path: ['serviceTo'] });
 

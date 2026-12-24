@@ -8,7 +8,7 @@ import type { RequestMeta } from '../../lib/request-meta';
 import type { ClientCtx } from '../../types/express';
 import { clientActor, diff, writeAudit } from '../audit/audit.service';
 import { todayIST } from '../../lib/dates';
-import { certifiedOf, computePlant, emptyAging, type CalcBill, type CalcPayment, type OmCategory, type PlantBillingResult, type PlantTotals } from './om-billing.calc';
+import { computePlant, emptyAging, shortCertifiedOf, type CalcBill, type CalcPayment, type OmCategory, type PlantBillingResult, type PlantTotals } from './om-billing.calc';
 import { DEFAULT_DUE_DAYS, type omBillCreateBody, type omBillPatchBody, type omPaymentCreateBody, type omPaymentPatchBody } from '../../shared/schemas/om-billing';
 
 type Ctx = ClientCtx;
@@ -83,6 +83,23 @@ export async function getBill(ctx: Ctx, id: string) {
   });
 }
 
+/** Work done stays inside one month, and neither it nor the submission date can be in the future. */
+function assertBillDates(serviceFrom: string, serviceTo: string, submissionDate: string) {
+  if (serviceTo < serviceFrom) throw badRequest('INVALID_RANGE', 'Service To must not be before Service From');
+  if (serviceTo.slice(0, 7) !== serviceFrom.slice(0, 7))
+    throw badRequest('INVALID_RANGE', 'The work done period must be within one month');
+  const today = todayIST();
+  if (submissionDate > today) throw badRequest('FUTURE_DATE', 'Bill submission date cannot be after today');
+  if (serviceTo > today) throw badRequest('FUTURE_DATE', 'Work done period cannot be after today');
+}
+
+/** The certified amount cannot exceed the net payable. Returns the short certified amount. */
+function checkCertified(b: CalcBill): number {
+  const short = shortCertifiedOf(b);
+  if (short < 0) throw badRequest('CERTIFIED_TOO_HIGH', 'Client certified amount cannot be more than the net payable amount');
+  return short;
+}
+
 export async function createBill(ctx: Ctx, b: z.infer<typeof omBillCreateBody>, meta: RequestMeta) {
   const id = randomUUID();
   const beforeGst = b.fixedCharge + b.variableCharge;
@@ -91,9 +108,11 @@ export async function createBill(ctx: Ctx, b: z.infer<typeof omBillCreateBody>, 
   const parts = {
     statutoryDeduction: b.statutoryDeduction ?? 0, sdDeduction: b.sdDeduction ?? 0, penaltyDeduction: b.penaltyDeduction ?? 0,
     withholdDeduction: b.withholdDeduction ?? 0, otherDeduction: b.otherDeduction ?? 0,
-    withholdReleased: b.withholdReleased ?? 0, shortCertified: b.shortCertified ?? 0,
+    withholdReleased: b.withholdReleased ?? 0,
   };
-  const certifiedAmount = certifiedOf({ totalAmount, ...parts } as CalcBill);
+  const certifiedAmount = b.certifiedAmount ?? null;
+  const shortCertified = checkCertified({ totalAmount, ...parts, certifiedAmount } as CalcBill);
+  assertBillDates(b.serviceFrom, b.serviceTo, b.submissionDate);
   const dueDate = addDays(b.submissionDate, b.dueDays ?? DEFAULT_DUE_DAYS);
   const serviceMonth = b.serviceFrom.slice(0, 7);
 
@@ -110,7 +129,7 @@ export async function createBill(ctx: Ctx, b: z.infer<typeof omBillCreateBody>, 
         id, ctx.tenantId, b.plantId, b.category, serviceMonth, b.serviceFrom, b.serviceTo, b.submissionDate, dueDate,
         b.fixedCharge, b.variableCharge, beforeGst, b.gstRate, gstAmount, totalAmount,
         parts.penaltyDeduction, parts.sdDeduction, parts.withholdDeduction, parts.withholdReleased,
-        parts.statutoryDeduction, parts.otherDeduction, parts.shortCertified, certifiedAmount,
+        parts.statutoryDeduction, parts.otherDeduction, shortCertified, certifiedAmount,
         b.notes ?? null, ctx.userId,
       ],
     );
@@ -142,16 +161,19 @@ export async function patchBill(ctx: Ctx, id: string, patch: z.infer<typeof omBi
       withholdReleased: patch.withholdReleased ?? n('withholdReleased'),
       statutoryDeduction: patch.statutoryDeduction ?? n('statutoryDeduction'),
       otherDeduction: patch.otherDeduction ?? n('otherDeduction'),
-      shortCertified: patch.shortCertified ?? n('shortCertified'),
     };
-    const certifiedAmount = certifiedOf({ totalAmount, ...parts } as CalcBill);
+    // null clears the certification; leaving the field out keeps what is stored
+    const certifiedAmount = patch.certifiedAmount !== undefined
+      ? patch.certifiedAmount
+      : before.certifiedAmount === null ? null : n('certifiedAmount');
+    const shortCertified = checkCertified({ totalAmount, ...parts, certifiedAmount } as CalcBill);
     const submissionDate = patch.submissionDate ?? toDay(before.submissionDate);
     // keep the bill's own payment term unless a new one is given
     const oldTerm = Math.round((Date.parse(`${toDay(before.dueDate)}T00:00:00Z`) - Date.parse(`${toDay(before.submissionDate)}T00:00:00Z`)) / 86_400_000);
     const dueDate = addDays(submissionDate, patch.dueDays ?? (Number.isFinite(oldTerm) ? oldTerm : DEFAULT_DUE_DAYS));
     const serviceFrom = patch.serviceFrom ?? toDay(before.serviceFrom);
     const serviceTo = patch.serviceTo ?? toDay(before.serviceTo);
-    if (serviceTo < serviceFrom) throw badRequest('INVALID_RANGE', 'Service To must not be before Service From');
+    assertBillDates(serviceFrom, serviceTo, submissionDate);
 
     await tx.query(
       `UPDATE app.om_bills SET
@@ -166,7 +188,7 @@ export async function patchBill(ctx: Ctx, id: string, patch: z.infer<typeof omBi
         patch.category ?? before.category, serviceFrom.slice(0, 7), serviceFrom, serviceTo, submissionDate, dueDate,
         fixed, variable, beforeGst, rate, gstAmount, totalAmount,
         parts.penaltyDeduction, parts.sdDeduction, parts.withholdDeduction, parts.withholdReleased,
-        parts.statutoryDeduction, parts.otherDeduction, parts.shortCertified, certifiedAmount,
+        parts.statutoryDeduction, parts.otherDeduction, shortCertified, certifiedAmount,
         patch.notes !== undefined ? (patch.notes ?? null) : before.notes,
       ],
     );
@@ -378,7 +400,7 @@ async function loadPlants(ctx: Ctx, q: BillingQuery): Promise<OmDetailResult> {
       statutoryDeduction: toNum(r.statutoryDeduction),
       otherDeduction: toNum(r.otherDeduction),
       shortCertified: toNum(r.shortCertified),
-      certifiedAmount: toNum(r.certifiedAmount),
+      certifiedAmount: r.certifiedAmount === null ? null : toNum(r.certifiedAmount),
       notes: toText(r.notes),
     }));
     const pays: CalcPayment[] = payRows.map((r) => ({

@@ -1,4 +1,4 @@
-import { computePlant, type CalcBill, type CalcPayment } from '../../src/modules/om-billing/om-billing.calc';
+import { computePlant, netPayable, type CalcBill, type CalcPayment } from '../../src/modules/om-billing/om-billing.calc';
 
 /**
  * The client's own tracker (O&M BILLING & PAYMENT TRACKER.xlsx, ACCOUNT LEDGER sheet), STP-120:
@@ -47,11 +47,12 @@ const bill = (i: number): CalcBill => {
     withholdReleased: i === 6 ? 200_000 : 0, // October 2025 bill
     otherDeduction: 0,
     shortCertified: 0,
-    certifiedAmount: 0,
+    certifiedAmount: null,
     notes: null,
   };
 };
-const BILLS = Array.from({ length: 20 }, (_, i) => bill(i));
+// the client certified every sample bill in full (certified = net payable)
+const BILLS = Array.from({ length: 20 }, (_, i) => bill(i)).map((b) => ({ ...b, certifiedAmount: netPayable(b) }));
 const pay = (id: string, paymentDate: string, amount: number): CalcPayment => ({
   id,
   plantId: 'p1',
@@ -64,16 +65,22 @@ const pay = (id: string, paymentDate: string, amount: number): CalcPayment => ({
 const PAYMENTS = [pay('y1', '2025-06-12', 4_500_000), pay('y2', '2026-03-13', 20_000_000), pay('y3', '2026-12-11', 42_500_000)];
 
 describe('O&M billing (the client tracker and revised dashboard rules)', () => {
-  it('a bill: net payable = total − (statutory + SD + penalty + withhold) + released; certified = net − short', () => {
-    const r = computePlant([BILLS[0]!, BILLS[1]!], [], undefined, '2025-12-31');
+  it('a bill: net payable = total − (statutory + SD + penalty + withhold) + released; short = net − certified', () => {
+    const uncertified = [BILLS[0]!, BILLS[1]!].map((b) => ({ ...b, certifiedAmount: null }));
+    const r = computePlant(uncertified, [], undefined, '2025-12-31');
     // April 2025: 3,776,000 − (128,000 + 160,000 + 500,000 + 200,000) = 2,788,000
     expect(r.bills[0]!.netPayable).toBe(2_788_000);
-    expect(r.bills[0]!.certifiedAmount).toBe(2_788_000);
+    // not certified yet: nothing certified, nothing short, and ageing still counts the net payable
+    expect(r.bills[0]!.certifiedAmount).toBeNull();
+    expect(r.bills[0]!.shortCertified).toBe(0);
+    expect(r.outstanding[0]!.outstanding).toBe(2_788_000);
     expect(r.bills[1]!.netPayable).toBe(3_488_000);
-    const short = { ...BILLS[1]!, shortCertified: 88_000 };
+    const short = { ...BILLS[1]!, certifiedAmount: 3_400_000 };
     const s = computePlant([short], [], undefined, '2025-12-31');
     expect(s.bills[0]!.netPayable).toBe(3_488_000);
     expect(s.bills[0]!.certifiedAmount).toBe(3_400_000);
+    expect(s.bills[0]!.shortCertified).toBe(88_000);
+    expect(s.outstanding[0]!.outstanding).toBe(3_400_000);
     expect(s.ledger[0]).toMatchObject({ net: 3_488_000, certified: 3_400_000, short: 88_000 });
   });
 
