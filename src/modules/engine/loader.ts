@@ -120,9 +120,9 @@ export async function loadSettings(tx: Tx, tenantId: string, plantId: string): P
     criticality: string; started_at: string; restored_at: string | null; status: string; impact: string;
     cause_category: string | null; expected_restore_on: string | null; fault: string }>(tx,
     `SELECT b.id, b.equipment_id, e.code AS equipment_code, e.name AS equipment_name, e.criticality,
-            b.started_at, b.restored_at, b.status, b.impact, b.cause_category, b.expected_restore_on, b.fault
+            b.started_at, b.restored_at, b.status, b.impact, b.cause_category, b.expected_restore_on, coalesce(b.fault, e.tag || ' failure') AS fault
        FROM app.breakdowns b JOIN app.equipment e ON e.tenant_id = b.tenant_id AND e.id = b.equipment_id
-      WHERE b.tenant_id = $1 AND b.plant_id = $2 AND b.status <> 'cancelled'
+      WHERE b.tenant_id = $1 AND b.plant_id = $2
       ORDER BY b.started_at`, [tenantId, plantId]);
   const breakdowns: BreakdownRecord[] = breakdownRows.map((b) => ({
     id: b.id, equipmentId: b.equipment_id, equipmentCode: b.equipment_code, equipmentName: b.equipment_name,

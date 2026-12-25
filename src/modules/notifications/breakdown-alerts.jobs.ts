@@ -35,12 +35,12 @@ registerHandler(QUEUES.breakdownAgeing, async () => {
         JOIN app.equipment e ON e.tenant_id = b.tenant_id AND e.id = b.equipment_id
         JOIN app.plants   p ON p.tenant_id = b.tenant_id AND p.id = b.plant_id
         JOIN s ON s.tenant_id = b.tenant_id AND s.plant_id = b.plant_id
-       WHERE b.status IN ('open', 'in_progress', 'awaiting_spares') AND s.enabled
+       WHERE b.status NOT IN ('completed', 'closed') AND s.enabled
          AND (e.criticality <> 'critical' OR s.critical_alert_enabled)`);
     for (const r of longOpen) {
       const threshold = r.criticality === 'critical' ? r.critical_long_open_days : r.long_open_days;
       if (r.days_open < threshold) continue;
-      const link = `/plants/${r.plant_id}/maintenance/breakdowns/${r.breakdown_id}?ageing=${r.days_open}`;
+      const link = `/?breakdown=${r.breakdown_id}&ageing=${r.days_open}`;
       if (await alreadySent(tx, r.tenant_id, 'N-O12', link)) continue;
       outbox.push(...await notify(tx, {
         tenantId: r.tenant_id, to: await plantRecipients(tx, r.tenant_id, r.plant_id, ['client_admin', 'editor']),
@@ -55,9 +55,9 @@ registerHandler(QUEUES.breakdownAgeing, async () => {
         FROM app.breakdowns b
         JOIN app.equipment e ON e.tenant_id = b.tenant_id AND e.id = b.equipment_id
         JOIN app.plants   p ON p.tenant_id = b.tenant_id AND p.id = b.plant_id
-       WHERE b.status IN ('open', 'in_progress', 'awaiting_spares') AND b.expected_restore_on < $1::date`, [today]);
+       WHERE b.status NOT IN ('completed', 'closed') AND b.expected_restore_on < $1::date`, [today]);
     for (const r of overdue) {
-      const link = `/plants/${r.plant_id}/maintenance/breakdowns/${r.id}?overdue=1`;
+      const link = `/?breakdown=${r.id}&overdue=1`;
       if (await alreadySent(tx, r.tenant_id, 'N-O13', link)) continue;
       outbox.push(...await notify(tx, {
         tenantId: r.tenant_id, to: await plantRecipients(tx, r.tenant_id, r.plant_id, ['client_admin', 'editor']),
@@ -82,12 +82,12 @@ registerHandler(QUEUES.breakdownAgeing, async () => {
         JOIN app.equipment e ON e.tenant_id = b.tenant_id AND e.id = b.equipment_id
         JOIN app.plants   p ON p.tenant_id = b.tenant_id AND p.id = b.plant_id
         JOIN s ON s.tenant_id = b.tenant_id AND s.plant_id = b.plant_id
-       WHERE b.status <> 'cancelled' AND s.enabled
+       WHERE s.enabled
          AND b.started_at >= now() - (s.repeat_window_days || ' days')::interval
        GROUP BY b.tenant_id, b.plant_id, p.name, b.equipment_id, e.name, s.repeat_threshold, s.repeat_window_days
       HAVING count(*) >= s.repeat_threshold`);
     for (const r of repeats) {
-      const link = `/plants/${r.plant_id}/maintenance/equipment/${r.equipment_id}?repeat=${today}`;
+      const link = `/?equipment=${r.equipment_id}&repeat=${today}`;
       if (await alreadySent(tx, r.tenant_id, 'N-O15', link)) continue;
       outbox.push(...await notify(tx, {
         tenantId: r.tenant_id, to: await plantRecipients(tx, r.tenant_id, r.plant_id, ['client_admin']),
