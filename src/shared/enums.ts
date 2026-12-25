@@ -65,7 +65,7 @@ export type ResultDisplayOverride = (typeof RESULT_DISPLAY_OVERRIDES)[number];
 export const MONITORING_TABS = ['key', 'chemicals', 'compliance', 'administrative', 'maintenance'] as const;
 export type MonitoringTab = (typeof MONITORING_TABS)[number];
 
-export const BREAKDOWN_STATUSES = ['open', 'in_progress', 'awaiting_spares', 'restored', 'cancelled'] as const;
+export const BREAKDOWN_STATUSES = ['reported', 'diagnosing', 'awaiting_parts', 'repairing', 'monitoring', 'completed', 'closed'] as const;
 export type BreakdownStatus = (typeof BREAKDOWN_STATUSES)[number];
 
 export const BREAKDOWN_UPDATE_KINDS = [
@@ -73,17 +73,19 @@ export const BREAKDOWN_UPDATE_KINDS = [
 ] as const;
 export type BreakdownUpdateKind = (typeof BREAKDOWN_UPDATE_KINDS)[number];
 
-export const CRITICALITIES = ['critical', 'major', 'minor'] as const;
+export const ACTION_STATUSES = ['open', 'in_progress', 'completed', 'cancelled'] as const;
+export const ACTION_TYPES = ['corrective', 'preventive', 'inspection', 'spares', 'other'] as const;
+export const PM_FREQUENCIES = ['daily', 'weekly', 'monthly', 'quarterly', 'yearly'] as const;
+export const PM_STATUSES = ['scheduled', 'in_progress', 'completed', 'cancelled'] as const;
+
+export const CRITICALITIES = ['critical', 'high', 'medium', 'low'] as const;
 export type Criticality = (typeof CRITICALITIES)[number];
 
 export const STANDBY_STATES = ['yes', 'no', 'none'] as const;
 export type StandbyState = (typeof STANDBY_STATES)[number];
 
-export const IMPACTS = ['none', 'reduced_capacity', 'bypass', 'plant_stopped'] as const;
+export const IMPACTS = ['none', 'partial_capacity', 'temporary_interruption', 'full_shutdown'] as const;
 export type Impact = (typeof IMPACTS)[number];
 
-export const CAUSE_CATEGORIES = [
-  'mechanical', 'electrical', 'instrumentation', 'process',
-  'power_failure', 'operator_error', 'wear_and_tear', 'other',
-] as const;
+export const CAUSE_CATEGORIES = ['mechanical', 'electrical', 'instrumentation', 'civil', 'process', 'other'] as const;
 export type CauseCategory = (typeof CAUSE_CATEGORIES)[number];
