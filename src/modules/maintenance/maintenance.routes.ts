@@ -1,11 +1,10 @@
-import { Router, type Request, type Response } from 'express';
+import { Router, type Request, type RequestHandler, type Response } from 'express';
 import { z } from 'zod';
 import { clientCtx } from '../../lib/context';
-import { notFound } from '../../lib/errors';
+import { forbidden, notFound } from '../../lib/errors';
 import { asyncHandler, created, ok } from '../../lib/http';
-import { pageMeta } from '../../lib/pagination';
 import { requestMeta } from '../../lib/request-meta';
-import { parseBody, parseParams, parseQuery } from '../../lib/validate';
+import { parseBody, parseParams } from '../../lib/validate';
 import { accountState } from '../../middleware/account-state';
 import { plantAccess } from '../../middleware/plant-access';
 import { requireClientAdmin } from '../../middleware/require-role';
@@ -13,45 +12,47 @@ import { uuid } from '../../shared/schemas/common';
 import * as m from '../../shared/schemas/maintenance';
 import * as svc from './maintenance.service';
 
-export const maintenanceRouter = Router({ mergeParams: true });
+const h = (fn: (req: Request, res: Response) => Promise<unknown>) => asyncHandler(fn);
 const idP = z.object({ plantId: uuid, id: uuid });
 const P = (req: Request) => {
   if (!req.plant) throw notFound('Plant');
   return req.plant;
 };
-const h = (fn: (req: Request, res: Response) => Promise<unknown>) => asyncHandler(fn);
-const read = [plantAccess('any'), accountState('read')];
-const write = [plantAccess(['editor']), accountState('write')];
-const admin = [plantAccess([]), requireClientAdmin, accountState('write')];
 
-// Equipment (EQP-*)
-maintenanceRouter.get('/equipment', ...read, h(async (req, res) => ok(res, await svc.listEquipment(clientCtx(req), P(req)))));
-maintenanceRouter.post('/equipment', ...admin, h(async (req, res) =>
-  created(res, await svc.createEquipment(clientCtx(req), P(req), parseBody(req, m.equipmentCreateBody), requestMeta(req)))));
+/** Everything the overview's maintenance sections show, for every plant the user can see. */
+export const maintenanceOverviewRouter = Router();
+maintenanceOverviewRouter.get('/', accountState('read'), h(async (req, res) => ok(res, await svc.getMaintenance(clientCtx(req)))));
+
+/** Plant roles that record work. The Client Admin passes plantAccess for every plant. */
+const write: RequestHandler[] = [plantAccess(['editor', 'checker', 'verifier']), accountState('write')];
+/** Recording a new breakdown and asking for a register change belong to the plant's own staff. */
+const plantStaffOnly: RequestHandler = (req, _res, next) =>
+  next(req.plant?.myRole === 'client_admin' ? forbidden('FORBIDDEN_ROLE', 'Plant staff record this; you review it.') : undefined);
+const admin: RequestHandler[] = [plantAccess([]), requireClientAdmin, accountState('write')];
+
+export const maintenanceRouter = Router({ mergeParams: true });
+
+maintenanceRouter.post('/equipment', ...write, h(async (req, res) =>
+  created(res, await svc.createEquipment(clientCtx(req), P(req), parseBody(req, m.equipmentBody), requestMeta(req)))));
 maintenanceRouter.patch('/equipment/:id', ...admin, h(async (req, res) =>
-  ok(res, await svc.patchEquipment(clientCtx(req), P(req), parseParams(req, idP).id, parseBody(req, m.equipmentPatchBody), requestMeta(req)))));
-maintenanceRouter.post('/equipment/:id/out-of-service', ...admin, h(async (req, res) =>
-  ok(res, await svc.setOutOfService(clientCtx(req), P(req), parseParams(req, idP).id, parseBody(req, m.equipmentOutOfServiceBody), requestMeta(req)))));
+  ok(res, await svc.updateEquipment(clientCtx(req), P(req), parseParams(req, idP).id, parseBody(req, m.equipmentBody), requestMeta(req)))));
+maintenanceRouter.post('/equipment/:id/requests', ...write, plantStaffOnly, h(async (req, res) =>
+  created(res, await svc.requestEquipmentEdit(clientCtx(req), P(req), parseParams(req, idP).id, parseBody(req, m.equipmentRequestBody), requestMeta(req)))));
+maintenanceRouter.post('/equipment-requests/:id/decision', ...admin, h(async (req, res) =>
+  ok(res, await svc.decideEquipmentRequest(clientCtx(req), P(req), parseParams(req, idP).id, parseBody(req, m.equipmentDecisionBody), requestMeta(req)))));
 
-// Breakdowns (BRK-*)
-maintenanceRouter.get('/breakdowns', ...read, h(async (req, res) => {
-  const q = parseQuery(req, m.breakdownListQuery);
-  const r = await svc.listBreakdowns(clientCtx(req), P(req), q);
-  ok(res, r.items, pageMeta(q, r.total));
-}));
-maintenanceRouter.post('/breakdowns', ...write, h(async (req, res) =>
-  created(res, await svc.logBreakdown(clientCtx(req), P(req), parseBody(req, m.breakdownCreateBody), requestMeta(req)))));
-maintenanceRouter.get('/breakdowns/:id', ...read, h(async (req, res) =>
-  ok(res, await svc.getBreakdown(clientCtx(req), P(req), parseParams(req, idP).id))));
+maintenanceRouter.post('/breakdowns', ...write, plantStaffOnly, h(async (req, res) =>
+  created(res, await svc.createBreakdown(clientCtx(req), P(req), parseBody(req, m.breakdownBody), requestMeta(req)))));
 maintenanceRouter.patch('/breakdowns/:id', ...write, h(async (req, res) =>
-  ok(res, await svc.updateBreakdown(clientCtx(req), P(req), parseParams(req, idP).id, parseBody(req, m.breakdownPatchBody), requestMeta(req)))));
-maintenanceRouter.post('/breakdowns/:id/restore', ...write, h(async (req, res) =>
-  ok(res, await svc.restoreBreakdown(clientCtx(req), P(req), parseParams(req, idP).id, parseBody(req, m.breakdownRestoreBody), requestMeta(req)))));
-maintenanceRouter.post('/breakdowns/:id/cancel', ...admin, h(async (req, res) =>
-  ok(res, await svc.cancelBreakdown(clientCtx(req), P(req), parseParams(req, idP).id, parseBody(req, m.breakdownCancelBody), requestMeta(req)))));
-maintenanceRouter.post('/breakdowns/:id/reopen', ...admin, h(async (req, res) =>
-  ok(res, await svc.reopenBreakdown(clientCtx(req), P(req), parseParams(req, idP).id, parseBody(req, m.breakdownReopenBody), requestMeta(req)))));
-maintenanceRouter.post('/breakdowns/:id/notes', ...write, h(async (req, res) =>
-  created(res, await svc.addNote(clientCtx(req), P(req), parseParams(req, idP).id, parseBody(req, m.breakdownNoteBody), requestMeta(req)))));
-maintenanceRouter.get('/breakdowns/:id/updates', ...read, h(async (req, res) =>
-  ok(res, await svc.listBreakdownUpdates(clientCtx(req), P(req), parseParams(req, idP).id))));
+  ok(res, await svc.updateBreakdown(clientCtx(req), P(req), parseParams(req, idP).id, parseBody(req, m.breakdownBody), requestMeta(req)))));
+maintenanceRouter.post('/breakdowns/:id/actions', ...write, h(async (req, res) =>
+  created(res, await svc.createAction(clientCtx(req), P(req), parseParams(req, idP).id, parseBody(req, m.actionBody), requestMeta(req)))));
+maintenanceRouter.patch('/breakdown-actions/:id', ...write, h(async (req, res) =>
+  ok(res, await svc.updateAction(clientCtx(req), P(req), parseParams(req, idP).id, parseBody(req, m.actionBody), requestMeta(req)))));
+
+maintenanceRouter.post('/pm/equipment', ...write, h(async (req, res) =>
+  created(res, await svc.createPmEquipment(clientCtx(req), P(req), parseBody(req, m.pmEquipmentBody), requestMeta(req)))));
+maintenanceRouter.post('/pm/source-plan', ...write, h(async (req, res) =>
+  created(res, await svc.copySourcePlan(clientCtx(req), P(req), parseBody(req, m.pmSourcePlanBody), requestMeta(req)))));
+maintenanceRouter.put('/pm/actions', ...write, h(async (req, res) =>
+  ok(res, await svc.savePmUpdate(clientCtx(req), P(req), parseBody(req, m.pmUpdateBody), requestMeta(req)))));

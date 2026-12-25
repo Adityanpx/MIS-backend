@@ -1,304 +1,324 @@
-import type { z } from 'zod';
-import { exec, many, maybeOne, one, setClause } from '../../db/sql';
+import { exec, many, maybeOne, one } from '../../db/sql';
 import { withTenant, type Tx } from '../../db/tenant';
 import { tenantTx } from '../../lib/context';
-import { todayIST } from '../../lib/dates';
+import { addDays, todayIST } from '../../lib/dates';
 import { conflict, notFound, unprocessable } from '../../lib/errors';
 import type { RequestMeta } from '../../lib/request-meta';
+import type * as m from '../../shared/schemas/maintenance';
 import type { ClientCtx, PlantCtx } from '../../types/express';
-import { clientActor, diff, writeAudit } from '../audit/audit.service';
+import { clientActor, writeAudit } from '../audit/audit.service';
 import { sendInBackground } from '../notifications/email.service';
 import { notify, plantRecipients } from '../notifications/notify.service';
 import { bumpVersions, markPdfsStale } from '../settings/versions';
-import type * as m from '../../shared/schemas/maintenance';
+import { PM_SOURCE_PLAN } from './pm-source';
 
 type Ctx = ClientCtx;
-const T = (ctx: Ctx) => tenantTx(ctx);
 
-/* ==================================================================== Equipment (EQP-*) */
+/** timestamptz -> 'YYYY-MM-DDTHH:MM' in plant time, and back. */
+const local = (col: string) => `to_char(${col} AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD"T"HH24:MI')`;
+const instant = (v: string | null | undefined) => (v ? `${v}:00+05:30` : null);
 
-const EQUIPMENT_COLS = `id, code, name, category, area, make_model AS "makeModel", capacity, criticality, standby,
-  installed_on AS "installedOn", status, out_of_service_reason AS "outOfServiceReason", out_of_service_on AS "outOfServiceOn",
-  is_active AS "isActive", notes`;
+/** Every maintenance write: one transaction, one audit row, one data-version bump. */
+async function write<T>(
+  ctx: Ctx, plant: PlantCtx, meta: RequestMeta, action: string, entity: string, after: unknown,
+  fn: (tx: Tx) => Promise<{ id: string; result?: T }>,
+) {
+  return withTenant(tenantTx(ctx), async (tx) => {
+    const r = await fn(tx);
+    await writeAudit(tx, clientActor(ctx), { action, entity, entityId: r.id, after }, meta);
+    await bumpVersions(tx, ctx.tenantId, plant.id, 'data');
+    return { id: r.id, result: r.result };
+  });
+}
 
-export async function listEquipment(ctx: Ctx, plant: PlantCtx) {
-  return withTenant(T(ctx), (tx) => many(tx, `
-    SELECT ${EQUIPMENT_COLS},
-           EXISTS (SELECT 1 FROM app.breakdowns b WHERE b.tenant_id = $1 AND b.equipment_id = equipment.id
-                     AND b.status NOT IN ('restored', 'cancelled')) AS "hasOpenBreakdown"
-      FROM app.equipment WHERE tenant_id = $1 AND plant_id = $2
-     ORDER BY criticality, name`,
-    [ctx.tenantId, plant.id]));
+/** Human numbers (BD-0001, ACT-0001, EQREQ-0001) run per company; the lock stops two saves sharing one. */
+async function nextNumber(tx: Tx, ctx: Ctx, table: 'breakdowns' | 'breakdown_actions' | 'equipment_requests') {
+  await exec(tx, 'SELECT pg_advisory_xact_lock(hashtext($1))', [`${ctx.tenantId}:${table}`]);
+  const r = await one<{ n: number }>(tx, `SELECT coalesce(max(number), 0) + 1 AS n FROM app.${table} WHERE tenant_id = $1`, [ctx.tenantId]);
+  return Number(r.n);
+}
+
+/* ==================================================================== read: everything the overview needs */
+
+export async function getMaintenance(ctx: Ctx) {
+  return withTenant(tenantTx(ctx), async (tx) => {
+    const all = ctx.isClientAdmin || ctx.isManagement;
+    const plants = await many<{ id: string; name: string; code: string }>(tx,
+      `SELECT id, name, code FROM app.plants WHERE tenant_id = $1 AND ($2::boolean OR id = ANY($3::uuid[])) ORDER BY name`,
+      [ctx.tenantId, all, Object.keys(ctx.plantRoles)]);
+    const p = [ctx.tenantId, plants.map((x) => x.id)];
+    const scope = 'tenant_id = $1 AND plant_id = ANY($2::uuid[])';
+
+    const equipment = await many(tx, `
+      SELECT id, plant_id AS "plantId", category AS type, tag, coalesce(serial_no, '') AS serial,
+             coalesce(area, '') AS area, criticality
+        FROM app.equipment WHERE ${scope} AND is_active ORDER BY category, tag`, p);
+    const breakdowns = await many(tx, `
+      SELECT id, plant_id AS "plantId", equipment_id AS "equipmentId", number, ${local('started_at')} AS "startedAt",
+             status, priority, coalesce(cause_category, 'other') AS category, impact, work_order AS "workOrder",
+             contractor, ${local('repair_started_at')} AS "repairStartedAt",
+             ${local('repair_finished_at')} AS "repairFinishedAt", ${local('restored_at')} AS "restoredAt",
+             root_cause AS "rootCause", corrective_action AS "repairPerformed", parts_cost::float8 AS "partsCost",
+             labour_cost::float8 AS "labourCost", other_cost::float8 AS "otherCost"
+        FROM app.breakdowns WHERE ${scope} ORDER BY started_at DESC`, p);
+    const actions = await many(tx, `
+      SELECT id, plant_id AS "plantId", breakdown_id AS "breakdownId", number, description, owner,
+             due_date AS "dueDate", status, action_type AS type, completed_on AS "completedOn"
+        FROM app.breakdown_actions WHERE ${scope} ORDER BY due_date`, p);
+    const requests = await many(tx, `
+      SELECT id, plant_id AS "plantId", equipment_id AS "equipmentId", number, before_data AS before,
+             proposed_data AS proposed, requester, reason, status, decided_by AS "decidedBy"
+        FROM app.equipment_requests WHERE ${scope} ORDER BY number DESC`, p);
+    const pmTasks = await many(tx, `
+      SELECT id, plant_id AS "plantId", seq::int AS seq, equipment_name AS "equipmentName", equipment_tag AS "equipmentTag",
+             part, action, frequency, owner, first_due AS "firstDue"
+        FROM app.pm_tasks WHERE ${scope} ORDER BY seq`, p);
+    const pmUpdates = await many(tx, `
+      SELECT u.task_id AS "taskId", u.due_date AS due, u.status, u.completed_on AS "completedOn", u.owner, u.notes
+        FROM app.pm_updates u JOIN app.pm_tasks t ON t.tenant_id = u.tenant_id AND t.id = u.task_id
+       WHERE u.tenant_id = $1 AND t.plant_id = ANY($2::uuid[])`, p);
+    return { plants, equipment, breakdowns, actions, requests, pmTasks, pmUpdates };
+  });
+}
+
+/* ==================================================================== equipment register */
+
+async function assertUnique(tx: Tx, ctx: Ctx, plant: PlantCtx, b: m.EquipmentInput, exceptId: string | null) {
+  const clash = await maybeOne<{ by_tag: boolean }>(tx, `
+    SELECT (plant_id = $2 AND upper(tag) = upper($3)) AS by_tag FROM app.equipment
+     WHERE tenant_id = $1 AND ($5::uuid IS NULL OR id <> $5)
+       AND ((plant_id = $2 AND upper(tag) = upper($3)) OR upper(serial_no) = upper($4))
+     ORDER BY 1 DESC LIMIT 1`, [ctx.tenantId, plant.id, b.tag, b.serial, exceptId]);
+  if (!clash) return;
+  if (clash.by_tag) throw conflict('TAG_TAKEN', 'Equipment Tag Number already exists in this plant.');
+  throw conflict('SERIAL_TAKEN', 'Equipment Serial Number is already registered.');
 }
 
 async function loadEquipment(tx: Tx, ctx: Ctx, plant: PlantCtx, id: string) {
-  const r = await maybeOne<Record<string, unknown>>(tx,
-    `SELECT ${EQUIPMENT_COLS} FROM app.equipment WHERE tenant_id = $1 AND plant_id = $2 AND id = $3`,
+  const r = await maybeOne<m.EquipmentInput>(tx, `
+    SELECT category AS type, tag, coalesce(serial_no, '') AS serial, coalesce(area, '') AS area, criticality
+      FROM app.equipment WHERE tenant_id = $1 AND plant_id = $2 AND id = $3 AND is_active FOR UPDATE`,
     [ctx.tenantId, plant.id, id]);
   if (!r) throw notFound('Equipment');
   return r;
 }
 
-export async function createEquipment(ctx: Ctx, plant: PlantCtx, b: z.infer<typeof m.equipmentCreateBody>, meta: RequestMeta) {
-  const row = await withTenant(T(ctx), async (tx) => {
-    const exists = await maybeOne(tx, 'SELECT 1 FROM app.equipment WHERE tenant_id = $1 AND plant_id = $2 AND code = $3',
-      [ctx.tenantId, plant.id, b.code]);
-    if (exists) throw conflict('CODE_TAKEN', 'An equipment item with this code already exists.');
-    const r = await one<{ id: string }>(tx, `
-      INSERT INTO app.equipment (tenant_id, plant_id, code, name, category, area, make_model, capacity, criticality,
-                                 standby, installed_on, notes, created_by)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING id`,
-      [ctx.tenantId, plant.id, b.code, b.name, b.category, b.area ?? null, b.makeModel ?? null, b.capacity ?? null,
-        b.criticality, b.standby, b.installedOn ?? null, b.notes ?? null, ctx.userId]);
-    await writeAudit(tx, clientActor(ctx), { action: 'equipment.create', entity: 'equipment', entityId: r.id, after: b }, meta);
-    await bumpVersions(tx, ctx.tenantId, plant.id, 'data');
-    return r.id;
-  });
-  return withTenant(T(ctx), (tx) => loadEquipment(tx, ctx, plant, row));
+async function saveEquipment(tx: Tx, ctx: Ctx, plant: PlantCtx, id: string, b: m.EquipmentInput) {
+  await assertUnique(tx, ctx, plant, b, id);
+  await exec(tx, `UPDATE app.equipment SET name = $4, category = $4, tag = $5, serial_no = $6, area = $7,
+      criticality = $8, updated_at = now(), updated_by = $9 WHERE tenant_id = $1 AND plant_id = $2 AND id = $3`,
+    [ctx.tenantId, plant.id, id, b.type, b.tag, b.serial, b.area, b.criticality, ctx.userId]);
+  await markPdfsStale(tx, ctx.tenantId, plant.id, plant.misStart, 'equipment_changed');
 }
 
-export async function patchEquipment(ctx: Ctx, plant: PlantCtx, id: string, b: z.infer<typeof m.equipmentPatchBody>, meta: RequestMeta) {
-  await withTenant(T(ctx), async (tx) => {
-    const before = await loadEquipment(tx, ctx, plant, id);
-    const set = setClause({
-      name: b.name, category: b.category, area: b.area, make_model: b.makeModel, capacity: b.capacity,
-      criticality: b.criticality, standby: b.standby, installed_on: b.installedOn, notes: b.notes, is_active: b.isActive,
-    }, 4);
-    if (set.values.length === 0) return;
-    await exec(tx, `UPDATE app.equipment SET ${set.sql} WHERE tenant_id = $1 AND plant_id = $2 AND id = $3`,
-      [ctx.tenantId, plant.id, id, ...set.values]);
-    const after = await loadEquipment(tx, ctx, plant, id);
-    await writeAudit(tx, clientActor(ctx), { action: 'equipment.update', entity: 'equipment', entityId: id, ...diff(before, after) }, meta);
-    // Criticality/active changes move the availability-% denominator for every period, so stale every MIS PDF.
-    await bumpVersions(tx, ctx.tenantId, plant.id, 'data');
-    await markPdfsStale(tx, ctx.tenantId, plant.id, plant.misStart, 'equipment_changed');
+export async function createEquipment(ctx: Ctx, plant: PlantCtx, b: m.EquipmentInput, meta: RequestMeta) {
+  return write(ctx, plant, meta, 'equipment.create', 'equipment', b, async (tx) => {
+    await assertUnique(tx, ctx, plant, b, null);
+    return one<{ id: string }>(tx, `
+      INSERT INTO app.equipment (tenant_id, plant_id, code, name, category, tag, serial_no, area, criticality, created_by)
+      VALUES ($1,$2,'EQ-' || upper(substr(replace(gen_random_uuid()::text, '-', ''), 1, 12)),$3,$3,$4,$5,$6,$7,$8)
+      RETURNING id`,
+      [ctx.tenantId, plant.id, b.type, b.tag, b.serial, b.area, b.criticality, ctx.userId]);
   });
-  return withTenant(T(ctx), (tx) => loadEquipment(tx, ctx, plant, id));
 }
 
-export async function setOutOfService(ctx: Ctx, plant: PlantCtx, id: string, b: z.infer<typeof m.equipmentOutOfServiceBody>, meta: RequestMeta) {
-  await withTenant(T(ctx), async (tx) => {
+export async function updateEquipment(ctx: Ctx, plant: PlantCtx, id: string, b: m.EquipmentInput, meta: RequestMeta) {
+  return write(ctx, plant, meta, 'equipment.update', 'equipment', b, async (tx) => {
     await loadEquipment(tx, ctx, plant, id);
-    const open = await maybeOne(tx, `SELECT 1 FROM app.breakdowns WHERE tenant_id = $1 AND equipment_id = $2
-       AND status NOT IN ('restored', 'cancelled')`, [ctx.tenantId, id]);
-    if (open) throw conflict('OPEN_BREAKDOWN', 'Close all open breakdowns before setting this equipment out of service.');
-    await exec(tx, `UPDATE app.equipment SET status = 'out_of_service', out_of_service_reason = $4, out_of_service_on = $5
-       WHERE tenant_id = $1 AND plant_id = $2 AND id = $3`,
-      [ctx.tenantId, plant.id, id, b.reason, b.on ?? todayIST()]);
-    await writeAudit(tx, clientActor(ctx), { action: 'equipment.out_of_service', entity: 'equipment', entityId: id, after: b, reason: b.reason }, meta);
-    await bumpVersions(tx, ctx.tenantId, plant.id, 'data');
+    await saveEquipment(tx, ctx, plant, id, b);
+    return { id };
   });
-  return withTenant(T(ctx), (tx) => loadEquipment(tx, ctx, plant, id));
 }
 
-/* ==================================================================== Breakdowns (BRK-*) */
-
-const BREAKDOWN_COLS = `b.id, b.equipment_id AS "equipmentId", e.code AS "equipmentCode", e.name AS "equipmentName",
-  e.criticality, b.started_at AS "startedAt", b.fault, b.cause_category AS "causeCategory", b.impact,
-  b.standby_running AS "standbyRunning", b.action_taken AS "actionTaken", b.spares_required AS "sparesRequired",
-  b.expected_restore_on AS "expectedRestoreOn", b.status, b.restored_at AS "restoredAt", b.root_cause AS "rootCause",
-  b.corrective_action AS "correctiveAction", b.cost, b.cancelled_reason AS "cancelledReason",
-  b.created_at AS "createdAt", b.created_by AS "createdBy"`;
-
-async function loadBreakdown(tx: Tx, ctx: Ctx, plant: PlantCtx, id: string) {
-  const r = await maybeOne<Record<string, unknown>>(tx,
-    `SELECT ${BREAKDOWN_COLS} FROM app.breakdowns b JOIN app.equipment e ON e.tenant_id = b.tenant_id AND e.id = b.equipment_id
-      WHERE b.tenant_id = $1 AND b.plant_id = $2 AND b.id = $3`,
-    [ctx.tenantId, plant.id, id]);
-  if (!r) throw notFound('Breakdown');
-  return r;
+export async function requestEquipmentEdit(
+  ctx: Ctx, plant: PlantCtx, equipmentId: string, body: m.EquipmentInput & { requester: string; reason: string }, meta: RequestMeta,
+) {
+  const { requester, reason, ...proposed } = body;
+  return write(ctx, plant, meta, 'equipment.edit_requested', 'equipment_request', body, async (tx) => {
+    const before = await loadEquipment(tx, ctx, plant, equipmentId);
+    await assertUnique(tx, ctx, plant, proposed, equipmentId);
+    const number = await nextNumber(tx, ctx, 'equipment_requests');
+    return one<{ id: string }>(tx, `
+      INSERT INTO app.equipment_requests (tenant_id, plant_id, equipment_id, number, before_data, proposed_data, requester, reason, created_by)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`,
+      [ctx.tenantId, plant.id, equipmentId, number, JSON.stringify(before), JSON.stringify(proposed), requester, reason, ctx.userId]);
+  });
 }
 
-async function assertEquipmentActive(tx: Tx, ctx: Ctx, plant: PlantCtx, equipmentId: string) {
-  const e = await maybeOne<{ is_active: boolean }>(tx,
-    'SELECT is_active FROM app.equipment WHERE tenant_id = $1 AND plant_id = $2 AND id = $3', [ctx.tenantId, plant.id, equipmentId]);
-  if (!e) throw notFound('Equipment');
-  if (!e.is_active) throw unprocessable('EQUIPMENT_INACTIVE', 'This equipment is deactivated.');
-}
-
-async function addUpdate(tx: Tx, ctx: Ctx, breakdownId: string, kind: string, statusAfter: string | null, note: string | null) {
-  await exec(tx, `INSERT INTO app.breakdown_updates (tenant_id, breakdown_id, user_id, kind, status_after, note)
-     VALUES ($1,$2,$3,$4,$5,$6)`, [ctx.tenantId, breakdownId, ctx.userId, kind, statusAfter, note]);
-}
-
-export async function logBreakdown(ctx: Ctx, plant: PlantCtx, b: z.infer<typeof m.breakdownCreateBody>, meta: RequestMeta) {
-  const outbox: Array<string | null> = [];
-  const row = await withTenant(T(ctx), async (tx) => {
-    await assertEquipmentActive(tx, ctx, plant, b.equipmentId);
-    if (new Date(b.startedAt).getTime() > Date.now()) throw unprocessable('FUTURE_START', 'Start time cannot be in the future.');
-    if (b.expectedRestoreOn < b.startedAt.slice(0, 10)) {
-      throw unprocessable('BAD_EXPECTED', 'Expected restoration must be on or after the start date.');
+export async function decideEquipmentRequest(
+  ctx: Ctx, plant: PlantCtx, id: string, b: { decision: 'approved' | 'rejected'; admin: string }, meta: RequestMeta,
+) {
+  return write(ctx, plant, meta, `equipment.edit_${b.decision}`, 'equipment_request', b, async (tx) => {
+    const r = await maybeOne<{ equipment_id: string; status: string; before_data: m.EquipmentInput; proposed_data: m.EquipmentInput }>(tx,
+      `SELECT equipment_id, status, before_data, proposed_data FROM app.equipment_requests
+        WHERE tenant_id = $1 AND plant_id = $2 AND id = $3 FOR UPDATE`, [ctx.tenantId, plant.id, id]);
+    if (!r) throw notFound('Request');
+    if (r.status !== 'pending') throw conflict('REQUEST_NOT_PENDING', 'This request is no longer pending.');
+    if (b.decision === 'approved') {
+      const current = await loadEquipment(tx, ctx, plant, r.equipment_id);
+      const changed = (Object.keys(current) as Array<keyof m.EquipmentInput>).some((k) => current[k] !== r.before_data[k]);
+      if (changed) throw conflict('RECORD_CHANGED', 'The registered record has changed. Submit a fresh request.');
+      await saveEquipment(tx, ctx, plant, r.equipment_id, r.proposed_data);
     }
-    const r = await one<{ id: string; criticality: string; equipment_name: string }>(tx, `
-      WITH ins AS (
-        INSERT INTO app.breakdowns (tenant_id, plant_id, equipment_id, started_at, fault, cause_category, impact,
-                                    standby_running, action_taken, spares_required, expected_restore_on, status, created_by)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'open',$12) RETURNING id
-      )
-      SELECT ins.id, e.criticality, e.name AS equipment_name FROM ins, app.equipment e
-       WHERE e.tenant_id = $1 AND e.id = $3`,
-      [ctx.tenantId, plant.id, b.equipmentId, b.startedAt, b.fault, b.causeCategory ?? null, b.impact, b.standbyRunning,
-        b.actionTaken ?? null, b.sparesRequired ?? null, b.expectedRestoreOn, ctx.userId]);
-    await addUpdate(tx, ctx, r.id, 'created', 'open', null);
-    await writeAudit(tx, clientActor(ctx), { action: 'breakdown.create', entity: 'breakdown', entityId: r.id, after: b }, meta);
-    await bumpVersions(tx, ctx.tenantId, plant.id, 'data');
+    await exec(tx, `UPDATE app.equipment_requests SET status = $3, decided_by = $4, decided_at = now()
+       WHERE tenant_id = $1 AND id = $2`, [ctx.tenantId, id, b.decision, b.admin]);
+    return { id };
+  });
+}
+
+/* ==================================================================== breakdowns */
+
+const CLOSED = ['completed', 'closed'];
+
+function checkTimes(b: m.BreakdownInput) {
+  if (CLOSED.includes(b.status) && !b.restoredAt) {
+    throw unprocessable('RESTORED_REQUIRED', 'Enter the restoration date and time before closing.');
+  }
+  const { startedAt: start, repairStartedAt: from, repairFinishedAt: to, restoredAt: restored } = b;
+  if ((restored && restored < start) || (from && from < start) || (to && (!from || to < from)) || (restored && to && to > restored)) {
+    throw unprocessable('BAD_TIME_ORDER', 'Check the order of failure, repair and restoration times.');
+  }
+  if (new Date(instant(start)!).getTime() > Date.now() + 60_000) {
+    throw unprocessable('FUTURE_START', 'Failure start cannot be in the future.');
+  }
+}
+
+const breakdownValues = (b: m.BreakdownInput) => [
+  b.equipmentId, instant(b.startedAt), b.status, b.priority, b.category, b.impact, b.workOrder || null, b.contractor || null,
+  instant(b.repairStartedAt), instant(b.repairFinishedAt), instant(b.restoredAt), b.rootCause || null,
+  b.repairPerformed || null, b.partsCost, b.labourCost, b.otherCost, b.partsCost + b.labourCost + b.otherCost,
+];
+const BREAKDOWN_FIELDS = ['equipment_id', 'started_at', 'status', 'priority', 'cause_category', 'impact', 'work_order',
+  'contractor', 'repair_started_at', 'repair_finished_at', 'restored_at', 'root_cause', 'corrective_action', 'parts_cost',
+  'labour_cost', 'other_cost', 'cost'];
+
+async function addTrail(tx: Tx, ctx: Ctx, id: string, kind: 'created' | 'status' | 'corrected', status: string) {
+  await exec(tx, `INSERT INTO app.breakdown_updates (tenant_id, breakdown_id, user_id, kind, status_after)
+     VALUES ($1,$2,$3,$4,$5)`, [ctx.tenantId, id, ctx.userId, kind, status]);
+}
+
+export async function createBreakdown(ctx: Ctx, plant: PlantCtx, b: m.BreakdownInput, meta: RequestMeta) {
+  checkTimes(b);
+  const outbox: Array<string | null> = [];
+  const r = await write(ctx, plant, meta, 'breakdown.create', 'breakdown', b, async (tx) => {
+    const equipment = await loadEquipment(tx, ctx, plant, b.equipmentId);
+    const number = await nextNumber(tx, ctx, 'breakdowns');
+    const params = [ctx.tenantId, plant.id, number, ctx.userId, ...breakdownValues(b)];
+    const row = await one<{ id: string }>(tx, `
+      INSERT INTO app.breakdowns (tenant_id, plant_id, number, created_by, ${BREAKDOWN_FIELDS.join(', ')})
+      VALUES (${params.map((_, i) => `$${i + 1}`).join(',')}) RETURNING id`, params);
+    await addTrail(tx, ctx, row.id, 'created', b.status);
     await markPdfsStale(tx, ctx.tenantId, plant.id, b.startedAt.slice(0, 10), 'breakdown_changed');
-    if (r.criticality === 'critical') {
+    if (b.priority === 'critical' || equipment.criticality === 'critical') {
       outbox.push(...await notify(tx, {
         tenantId: ctx.tenantId, to: await plantRecipients(tx, ctx.tenantId, plant.id, ['client_admin', 'editor']),
         code: 'N-O11', critical: true, email: true,
-        title: `${plant.name}: CRITICAL breakdown — ${r.equipment_name}`, body: b.fault,
-        link: `/plants/${plant.id}/maintenance/breakdowns/${r.id}`,
+        title: `${plant.name}: CRITICAL breakdown — ${equipment.tag}`, body: `${equipment.type} failed.`, link: '/',
       }));
     }
-    return r.id;
+    return row;
   });
   sendInBackground(outbox);
-  return withTenant(T(ctx), (tx) => loadBreakdown(tx, ctx, plant, row));
+  return r;
 }
 
-const OPEN_STATUSES = ['open', 'in_progress', 'awaiting_spares'];
-
-export async function updateBreakdown(ctx: Ctx, plant: PlantCtx, id: string, b: z.infer<typeof m.breakdownPatchBody>, meta: RequestMeta) {
-  await withTenant(T(ctx), async (tx) => {
-    const before = await maybeOne<{ status: string; started_at: string }>(tx,
-      'SELECT status, started_at FROM app.breakdowns WHERE tenant_id = $1 AND plant_id = $2 AND id = $3 FOR UPDATE',
-      [ctx.tenantId, plant.id, id]);
+export async function updateBreakdown(ctx: Ctx, plant: PlantCtx, id: string, b: m.BreakdownInput, meta: RequestMeta) {
+  checkTimes(b);
+  return write(ctx, plant, meta, 'breakdown.update', 'breakdown', b, async (tx) => {
+    const before = await maybeOne<{ status: string; started_on: string }>(tx,
+      `SELECT status, (started_at AT TIME ZONE 'Asia/Kolkata')::date AS started_on FROM app.breakdowns
+        WHERE tenant_id = $1 AND plant_id = $2 AND id = $3 FOR UPDATE`, [ctx.tenantId, plant.id, id]);
     if (!before) throw notFound('Breakdown');
-    if (!OPEN_STATUSES.includes(before.status)) throw conflict('BREAKDOWN_NOT_OPEN', 'This breakdown is already closed.');
-    if (b.status && !OPEN_STATUSES.includes(b.status)) throw unprocessable('INVALID_STATUS', 'Use restore/cancel to close a breakdown.');
-    const beforeDto = await loadBreakdown(tx, ctx, plant, id);
-    const set = setClause({
-      fault: b.fault, cause_category: b.causeCategory, impact: b.impact, standby_running: b.standbyRunning,
-      action_taken: b.actionTaken, spares_required: b.sparesRequired, expected_restore_on: b.expectedRestoreOn, status: b.status,
-    }, 4);
-    if (set.values.length) {
-      await exec(tx, `UPDATE app.breakdowns SET ${set.sql} WHERE tenant_id = $1 AND plant_id = $2 AND id = $3`,
-        [ctx.tenantId, plant.id, id, ...set.values]);
+    await loadEquipment(tx, ctx, plant, b.equipmentId);
+    await exec(tx, `UPDATE app.breakdowns SET ${BREAKDOWN_FIELDS.map((f, i) => `${f} = $${i + 5}`).join(', ')},
+        updated_at = now(), updated_by = $4 WHERE tenant_id = $1 AND plant_id = $2 AND id = $3`,
+      [ctx.tenantId, plant.id, id, ctx.userId, ...breakdownValues(b)]);
+    await addTrail(tx, ctx, id, before.status === b.status ? 'corrected' : 'status', b.status);
+    const startedOn = b.startedAt.slice(0, 10);
+    await markPdfsStale(tx, ctx.tenantId, plant.id, before.started_on < startedOn ? before.started_on : startedOn, 'breakdown_changed');
+    return { id };
+  });
+}
+
+/* ==================================================================== follow-up actions */
+
+const completedOn = (b: m.ActionInput) => (b.status === 'completed' ? (b.completedOn ?? todayIST()) : (b.completedOn ?? null));
+
+export async function createAction(ctx: Ctx, plant: PlantCtx, breakdownId: string, b: m.ActionInput, meta: RequestMeta) {
+  return write(ctx, plant, meta, 'breakdown_action.create', 'breakdown_action', b, async (tx) => {
+    const found = await maybeOne(tx, 'SELECT 1 FROM app.breakdowns WHERE tenant_id = $1 AND plant_id = $2 AND id = $3',
+      [ctx.tenantId, plant.id, breakdownId]);
+    if (!found) throw notFound('Breakdown');
+    const number = await nextNumber(tx, ctx, 'breakdown_actions');
+    return one<{ id: string }>(tx, `
+      INSERT INTO app.breakdown_actions (tenant_id, plant_id, breakdown_id, number, description, owner, due_date, status,
+                                         action_type, completed_on, created_by)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id`,
+      [ctx.tenantId, plant.id, breakdownId, number, b.description, b.owner, b.dueDate, b.status, b.type, completedOn(b), ctx.userId]);
+  });
+}
+
+export async function updateAction(ctx: Ctx, plant: PlantCtx, id: string, b: m.ActionInput, meta: RequestMeta) {
+  return write(ctx, plant, meta, 'breakdown_action.update', 'breakdown_action', b, async (tx) => {
+    const found = await maybeOne(tx, 'SELECT 1 FROM app.breakdown_actions WHERE tenant_id = $1 AND plant_id = $2 AND id = $3',
+      [ctx.tenantId, plant.id, id]);
+    if (!found) throw notFound('Action');
+    await exec(tx, `UPDATE app.breakdown_actions SET description = $4, owner = $5, due_date = $6, status = $7,
+        action_type = $8, completed_on = $9, updated_at = now(), updated_by = $10
+       WHERE tenant_id = $1 AND plant_id = $2 AND id = $3`,
+      [ctx.tenantId, plant.id, id, b.description, b.owner, b.dueDate, b.status, b.type, completedOn(b), ctx.userId]);
+    return { id };
+  });
+}
+
+/* ==================================================================== preventive maintenance */
+
+export async function createPmEquipment(ctx: Ctx, plant: PlantCtx, b: m.PmEquipmentInput, meta: RequestMeta) {
+  return write(ctx, plant, meta, 'pm.equipment_added', 'pm_task', b, async (tx) => {
+    let id = '';
+    for (const a of b.actions) {
+      const row = await one<{ id: string }>(tx, `
+        INSERT INTO app.pm_tasks (tenant_id, plant_id, equipment_name, equipment_tag, part, action, frequency, owner, first_due, created_by)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id`,
+        [ctx.tenantId, plant.id, b.name, b.tag || null, a.part, a.action, a.frequency, a.owner, a.firstDue, ctx.userId]);
+      id = row.id;
     }
-    if (b.status && b.status !== before.status) await addUpdate(tx, ctx, id, 'status', b.status, b.note ?? null);
-    else if (b.note) await addUpdate(tx, ctx, id, 'note', null, b.note);
-    const afterDto = await loadBreakdown(tx, ctx, plant, id);
-    await writeAudit(tx, clientActor(ctx), { action: 'breakdown.update', entity: 'breakdown', entityId: id, ...diff(beforeDto, afterDto) }, meta);
-    await bumpVersions(tx, ctx.tenantId, plant.id, 'data');
-    await markPdfsStale(tx, ctx.tenantId, plant.id, before.started_at.slice(0, 10), 'breakdown_changed');
+    return { id };
   });
-  return withTenant(T(ctx), (tx) => loadBreakdown(tx, ctx, plant, id));
 }
 
-export async function restoreBreakdown(ctx: Ctx, plant: PlantCtx, id: string, b: z.infer<typeof m.breakdownRestoreBody>, meta: RequestMeta) {
-  const outbox: Array<string | null> = [];
-  await withTenant(T(ctx), async (tx) => {
-    const before = await maybeOne<{ status: string; started_at: string; equipment_name: string }>(tx,
-      `SELECT bd.status, bd.started_at, e.name AS equipment_name
-         FROM app.breakdowns bd JOIN app.equipment e ON e.tenant_id = bd.tenant_id AND e.id = bd.equipment_id
-        WHERE bd.tenant_id = $1 AND bd.plant_id = $2 AND bd.id = $3 FOR UPDATE`,
-      [ctx.tenantId, plant.id, id]);
-    if (!before) throw notFound('Breakdown');
-    if (!OPEN_STATUSES.includes(before.status)) throw conflict('BREAKDOWN_NOT_OPEN', 'This breakdown is already closed.');
-    if (new Date(b.restoredAt).getTime() < new Date(before.started_at).getTime()) {
-      throw unprocessable('BAD_RESTORED_AT', 'Restoration time cannot be before the start time.');
+/** Adds the standard plan to a plant; tasks the plant already has are skipped. */
+export async function copySourcePlan(ctx: Ctx, plant: PlantCtx, b: { startDate: string }, meta: RequestMeta) {
+  const r = await write<number>(ctx, plant, meta, 'pm.source_plan_copied', 'plant', b, async (tx) => {
+    await exec(tx, 'SELECT pg_advisory_xact_lock(hashtext($1))', [`${ctx.tenantId}:pm:${plant.id}`]);
+    let added = 0;
+    for (const t of PM_SOURCE_PLAN) {
+      const row = await maybeOne<{ id: string }>(tx, `
+        INSERT INTO app.pm_tasks (tenant_id, plant_id, equipment_name, part, action, frequency, owner, first_due, created_by)
+        SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9 WHERE NOT EXISTS (
+          SELECT 1 FROM app.pm_tasks WHERE tenant_id = $1 AND plant_id = $2 AND equipment_name = $3 AND part = $4 AND action = $5)
+        RETURNING id`,
+        [ctx.tenantId, plant.id, t.equipment, t.part, t.action, t.frequency, t.owner, addDays(b.startDate, t.offsetDays), ctx.userId]);
+      if (row) added += 1;
     }
-    await exec(tx, `UPDATE app.breakdowns SET status = 'restored', restored_at = $4, root_cause = $5, corrective_action = $6,
-        cost = $7, updated_by = $8 WHERE tenant_id = $1 AND plant_id = $2 AND id = $3`,
-      [ctx.tenantId, plant.id, id, b.restoredAt, b.rootCause, b.correctiveAction ?? null, b.cost ?? null, ctx.userId]);
-    await addUpdate(tx, ctx, id, 'restored', 'restored', b.note ?? null);
-    await writeAudit(tx, clientActor(ctx), { action: 'breakdown.restore', entity: 'breakdown', entityId: id, after: b }, meta);
-    await bumpVersions(tx, ctx.tenantId, plant.id, 'data');
-    await markPdfsStale(tx, ctx.tenantId, plant.id, before.started_at.slice(0, 10), 'breakdown_changed');
-    outbox.push(...await notify(tx, {
-      tenantId: ctx.tenantId, to: await plantRecipients(tx, ctx.tenantId, plant.id, ['client_admin', 'editor']),
-      code: 'N-O14', title: `${plant.name}: breakdown restored — ${before.equipment_name}`, body: b.rootCause,
-      link: `/plants/${plant.id}/maintenance/breakdowns/${id}`,
-    }));
+    return { id: plant.id, result: added };
   });
-  sendInBackground(outbox);
-  return withTenant(T(ctx), (tx) => loadBreakdown(tx, ctx, plant, id));
+  return { added: r.result ?? 0 };
 }
 
-export async function cancelBreakdown(ctx: Ctx, plant: PlantCtx, id: string, b: z.infer<typeof m.breakdownCancelBody>, meta: RequestMeta) {
-  await withTenant(T(ctx), async (tx) => {
-    const before = await maybeOne<{ status: string; started_at: string }>(tx,
-      'SELECT status, started_at FROM app.breakdowns WHERE tenant_id = $1 AND plant_id = $2 AND id = $3 FOR UPDATE',
-      [ctx.tenantId, plant.id, id]);
-    if (!before) throw notFound('Breakdown');
-    if (!OPEN_STATUSES.includes(before.status)) throw conflict('BREAKDOWN_NOT_OPEN', 'This breakdown is already closed.');
-    await exec(tx, `UPDATE app.breakdowns SET status = 'cancelled', cancelled_reason = $4, updated_by = $5
-       WHERE tenant_id = $1 AND plant_id = $2 AND id = $3`, [ctx.tenantId, plant.id, id, b.reason, ctx.userId]);
-    await addUpdate(tx, ctx, id, 'cancelled', 'cancelled', b.reason);
-    await writeAudit(tx, clientActor(ctx), { action: 'breakdown.cancel', entity: 'breakdown', entityId: id, reason: b.reason }, meta);
-    await bumpVersions(tx, ctx.tenantId, plant.id, 'data');
-    await markPdfsStale(tx, ctx.tenantId, plant.id, before.started_at.slice(0, 10), 'breakdown_changed');
-  });
-  return withTenant(T(ctx), (tx) => loadBreakdown(tx, ctx, plant, id));
-}
-
-export async function reopenBreakdown(ctx: Ctx, plant: PlantCtx, id: string, b: z.infer<typeof m.breakdownReopenBody>, meta: RequestMeta) {
-  await withTenant(T(ctx), async (tx) => {
-    const before = await maybeOne<{ status: string; started_at: string }>(tx,
-      'SELECT status, started_at FROM app.breakdowns WHERE tenant_id = $1 AND plant_id = $2 AND id = $3 FOR UPDATE',
-      [ctx.tenantId, plant.id, id]);
-    if (!before) throw notFound('Breakdown');
-    if (before.status !== 'restored') throw conflict('BREAKDOWN_NOT_RESTORED', 'Only a restored breakdown can be reopened.');
-    await exec(tx, `UPDATE app.breakdowns SET status = 'open', restored_at = NULL, root_cause = NULL, corrective_action = NULL,
-        cost = NULL, updated_by = $4 WHERE tenant_id = $1 AND plant_id = $2 AND id = $3`, [ctx.tenantId, plant.id, id, ctx.userId]);
-    await addUpdate(tx, ctx, id, 'reopened', 'open', b.reason);
-    await writeAudit(tx, clientActor(ctx), { action: 'breakdown.reopen', entity: 'breakdown', entityId: id, reason: b.reason }, meta);
-    await bumpVersions(tx, ctx.tenantId, plant.id, 'data');
-    await markPdfsStale(tx, ctx.tenantId, plant.id, before.started_at.slice(0, 10), 'breakdown_changed');
-  });
-  return withTenant(T(ctx), (tx) => loadBreakdown(tx, ctx, plant, id));
-}
-
-export async function addNote(ctx: Ctx, plant: PlantCtx, id: string, b: z.infer<typeof m.breakdownNoteBody>, meta: RequestMeta) {
-  await withTenant(T(ctx), async (tx) => {
-    const before = await maybeOne(tx, 'SELECT 1 FROM app.breakdowns WHERE tenant_id = $1 AND plant_id = $2 AND id = $3',
-      [ctx.tenantId, plant.id, id]);
-    if (!before) throw notFound('Breakdown');
-    await addUpdate(tx, ctx, id, 'note', null, b.note);
-    await writeAudit(tx, clientActor(ctx), { action: 'breakdown.note', entity: 'breakdown', entityId: id, after: b }, meta);
-  });
-  return listBreakdownUpdates(ctx, plant, id);
-}
-
-export async function listBreakdowns(ctx: Ctx, plant: PlantCtx, q: z.infer<typeof m.breakdownListQuery>) {
-  return withTenant(T(ctx), async (tx) => {
-    const where = `b.tenant_id = $1 AND b.plant_id = $2
-       AND ($3::text IS NULL OR ($3 = 'open_any' AND b.status IN ('open','in_progress','awaiting_spares')) OR b.status = $3)
-       AND ($4::date IS NULL OR b.started_at >= $4::date)
-       AND ($5::date IS NULL OR b.started_at < ($5::date + 1))
-       AND ($6::uuid IS NULL OR b.equipment_id = $6)
-       AND ($7::text IS NULL OR e.criticality = $7)`;
-    const params = [ctx.tenantId, plant.id, q.status ?? null, q.from ?? null, q.to ?? null, q.equipmentId ?? null, q.criticality ?? null];
-    const { total } = await one<{ total: number }>(tx,
-      `SELECT count(*) AS total FROM app.breakdowns b JOIN app.equipment e ON e.tenant_id = b.tenant_id AND e.id = b.equipment_id WHERE ${where}`, params);
-    const items = await many(tx,
-      `SELECT ${BREAKDOWN_COLS} FROM app.breakdowns b JOIN app.equipment e ON e.tenant_id = b.tenant_id AND e.id = b.equipment_id
-        WHERE ${where} ORDER BY b.started_at DESC LIMIT $8 OFFSET $9`,
-      [...params, q.pageSize, (q.page - 1) * q.pageSize]);
-    return { items, total };
-  });
-}
-
-export async function getBreakdown(ctx: Ctx, plant: PlantCtx, id: string) {
-  return withTenant(T(ctx), async (tx) => ({
-    ...(await loadBreakdown(tx, ctx, plant, id)),
-    updates: await listUpdatesTx(tx, ctx, id),
-  }));
-}
-
-async function listUpdatesTx(tx: Tx, ctx: Ctx, breakdownId: string) {
-  return many(tx, `
-    SELECT u.id, u.at, u.user_id AS "userId", usr.name AS "userName", u.kind, u.status_after AS "statusAfter", u.note
-      FROM app.breakdown_updates u LEFT JOIN app.users usr ON usr.tenant_id = u.tenant_id AND usr.id = u.user_id
-     WHERE u.tenant_id = $1 AND u.breakdown_id = $2 ORDER BY u.at`, [ctx.tenantId, breakdownId]);
-}
-
-export async function listBreakdownUpdates(ctx: Ctx, plant: PlantCtx, id: string) {
-  return withTenant(T(ctx), async (tx) => {
-    const exists = await maybeOne(tx, 'SELECT 1 FROM app.breakdowns WHERE tenant_id = $1 AND plant_id = $2 AND id = $3',
-      [ctx.tenantId, plant.id, id]);
-    if (!exists) throw notFound('Breakdown');
-    return listUpdatesTx(tx, ctx, id);
+export async function savePmUpdate(ctx: Ctx, plant: PlantCtx, b: m.PmUpdateInput, meta: RequestMeta) {
+  const done = b.status === 'completed' ? (b.completedOn ?? todayIST()) : null;
+  if (done && done > todayIST()) throw unprocessable('FUTURE_COMPLETION', 'Completion date cannot be in the future.');
+  return write(ctx, plant, meta, 'pm.action_updated', 'pm_task', b, async (tx) => {
+    const task = await maybeOne<{ first_due: string }>(tx,
+      'SELECT first_due FROM app.pm_tasks WHERE tenant_id = $1 AND plant_id = $2 AND id = $3', [ctx.tenantId, plant.id, b.taskId]);
+    if (!task || b.due < task.first_due) throw notFound('PM action');
+    await exec(tx, `
+      INSERT INTO app.pm_updates (tenant_id, task_id, due_date, status, completed_on, owner, notes, updated_by)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+      ON CONFLICT (tenant_id, task_id, due_date) DO UPDATE SET status = excluded.status, completed_on = excluded.completed_on,
+        owner = excluded.owner, notes = excluded.notes, updated_at = now(), updated_by = excluded.updated_by`,
+      [ctx.tenantId, b.taskId, b.due, b.status, done, b.owner, b.notes || null, ctx.userId]);
+    return { id: b.taskId };
   });
 }
