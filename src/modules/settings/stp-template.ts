@@ -34,7 +34,7 @@ export const STP_TEMPLATE: PlantTemplate = {
       aggregation: 'sum', stdType: 'per_day', direction: 'higher_better', eventRule: 'above_std', resultNoun: 'INFLOW',
       block: 1, order: 1, misSection: 'key', misOrder: 1, dashboardCard: true, dashboardOrder: 1, chartType: 'bar',
       chartMetric: 'avg_per_day', standard: { std: 120 } },
-    { code: 'EB_KWH', name: 'EB power consumed', shortName: 'EB power', group: 'key', unit: 'kWh', decimals: 0, hardMin: 0,
+    { code: 'EB_KWH', name: 'Grid Power consumed', shortName: 'Grid Power', group: 'key', unit: 'kWh', decimals: 0, hardMin: 0,
       aggregation: 'sum', stdType: 'per_day', direction: 'lower_better', eventRule: 'above_std', resultNoun: 'POWER CONSUMED',
       block: 1, order: 2, misSection: 'key', misOrder: 2, dashboardCard: true, dashboardOrder: 2, chartType: 'bar',
       chartMetric: 'avg_per_day', standard: { std: 18200 } },
@@ -97,7 +97,7 @@ export const STP_TEMPLATE: PlantTemplate = {
   ],
   safety: [
     { code: 'HELMET', name: 'Safety helmets', qty: 12 },
-    { code: 'SHOES', name: 'Safety shoes', qty: 21 },
+    { code: 'SHOES', name: 'PPE Kits', qty: 21 },
     { code: 'BELT', name: 'Safety belts', qty: 15 },
   ],
   cash: { alertLimit: 1500, pettyFloat: 10000 },

@@ -148,7 +148,7 @@ describe('golden: reports (B8)', () => {
     const t = rpt.custom(bundle, '2024-11-01', D, ['INFLOW', 'EB_KWH', 'DG_KWH', 'OUT_PH', 'OUT_FC']);
     const v = (item: string) => t.rows.find((r) => String(r.item).startsWith(item))!.value as number;
     expect(v('Inflow')).toBe(86664);
-    expect(v('EB power')).toBe(13046190);
+    expect(v('Grid Power')).toBe(13046190);
     expect(v('DG power')).toBe(766350);
     near(v('Outlet pH'), 7.378, 2);
     near(v('Outlet FC'), 85.394, 2);
