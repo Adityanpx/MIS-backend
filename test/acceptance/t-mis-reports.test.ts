@@ -100,8 +100,8 @@ describe('Acceptance — MIS report, dashboard, Portfolio and PDF', () => {
           ],
           breakdowns: [
             { id: 'bd1', equipmentId: 'eq1', equipmentCode: 'EQ-1', equipmentName: 'Blower', criticality: 'critical' as const,
-              startedAt: '2026-09-01T06:00:00+05:30', restoredAt: null, status: 'open',
-              impact: 'plant_stopped' as const, causeCategory: null, expectedRestoreOn: null, fault: 'Bearing failure' },
+              startedAt: '2026-09-01T06:00:00+05:30', restoredAt: null, status: 'reported',
+              impact: 'full_shutdown' as const, causeCategory: null, expectedRestoreOn: null, fault: 'Bearing failure' },
           ],
         },
       };

@@ -93,14 +93,14 @@ describe('portfolio rows and issues', () => {
         ...settings.maintenance, enabled: true, longOpenAlertDays: 3,
         equipment: [
           { id: 'eq1', code: 'EQ-1', name: 'Blower', category: 'blower', criticality: 'critical', standby: 'none', status: 'in_service', isActive: true },
-          { id: 'eq2', code: 'EQ-2', name: 'Pump', category: 'pump', criticality: 'normal', standby: 'none', status: 'in_service', isActive: true },
+          { id: 'eq2', code: 'EQ-2', name: 'Pump', category: 'pump', criticality: 'low', standby: 'none', status: 'in_service', isActive: true },
         ],
         breakdowns: [
           { id: 'b1', equipmentId: 'eq1', equipmentCode: 'EQ-1', equipmentName: 'Blower', criticality: 'critical',
-            startedAt: '2026-09-20T06:00:00+05:30', restoredAt: null, status: 'open', impact: 'plant_stopped',
+            startedAt: '2026-09-20T06:00:00+05:30', restoredAt: null, status: 'reported', impact: 'full_shutdown',
             causeCategory: null, expectedRestoreOn: null, fault: 'Bearing' },
-          { id: 'b2', equipmentId: 'eq2', equipmentCode: 'EQ-2', equipmentName: 'Pump', criticality: 'normal',
-            startedAt: '2026-09-10T06:00:00+05:30', restoredAt: null, status: 'open', impact: 'reduced_capacity',
+          { id: 'b2', equipmentId: 'eq2', equipmentCode: 'EQ-2', equipmentName: 'Pump', criticality: 'low',
+            startedAt: '2026-09-10T06:00:00+05:30', restoredAt: null, status: 'reported', impact: 'partial_capacity',
             causeCategory: null, expectedRestoreOn: null, fault: 'Seal' },
         ],
       },

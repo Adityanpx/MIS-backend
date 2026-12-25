@@ -39,6 +39,7 @@ export const EXEMPT: Record<string, string> = {
   'GET /company': 'own tenant (leak check below)', 'PATCH /company': 'own tenant', 'POST /company/logo': 'own tenant',
   'GET /company/users': 'list (leak check below)', 'GET /company/audit': 'list (leak check below)',
   'GET /plants': 'list (leak check below)',
+  'GET /maintenance': 'own tenant only (plants filtered by tenant and the user\'s own roles)',
   'GET /company/portfolio': 'own tenant only (built from listPlants, same as /plants)',
 };
 

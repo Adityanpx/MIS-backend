@@ -2,8 +2,8 @@ import { computeMetrics, downtimeHoursInPeriod, openAsOf } from '../../../src/mo
 import type { BreakdownRecord } from '../../../src/modules/engine/core/types';
 
 const bd = (over: Partial<BreakdownRecord> = {}): BreakdownRecord => ({
-  id: 'b1', equipmentId: 'e1', equipmentCode: 'EQ1', equipmentName: 'Pump 1', criticality: 'major',
-  startedAt: '2026-09-10T04:00:00.000Z', restoredAt: null, status: 'open', impact: 'reduced_capacity',
+  id: 'b1', equipmentId: 'e1', equipmentCode: 'EQ1', equipmentName: 'Pump 1', criticality: 'high',
+  startedAt: '2026-09-10T04:00:00.000Z', restoredAt: null, status: 'reported', impact: 'partial_capacity',
   causeCategory: null, expectedRestoreOn: '2026-09-11', fault: 'Bearing noise', ...over,
 });
 
@@ -13,7 +13,7 @@ describe('engine/core/maintenance: pure, deterministic for a past report date (M
     expect(openAsOf(open, '2026-09-10')).toBe(true);
     expect(openAsOf(open, '2026-09-30')).toBe(true); // still open on a much later report date
 
-    const restored = bd({ status: 'restored', restoredAt: '2026-09-12T10:00:00.000Z' });
+    const restored = bd({ status: 'completed', restoredAt: '2026-09-12T10:00:00.000Z' });
     expect(openAsOf(restored, '2026-09-11')).toBe(true); // open as of a date before the restoration
     expect(openAsOf(restored, '2026-09-12')).toBe(false); // restored same day → closed by end of that IST day
     expect(openAsOf(restored, '2026-09-13')).toBe(false);
@@ -47,7 +47,7 @@ describe('engine/core/maintenance: pure, deterministic for a past report date (M
 
   it('computeMetrics: availability% and MTTR over a period with a known equipment count', () => {
     const breakdowns = [
-      bd({ id: 'a', startedAt: '2026-09-05T00:00:00.000Z', restoredAt: '2026-09-05T12:00:00.000Z', status: 'restored' }),
+      bd({ id: 'a', startedAt: '2026-09-05T00:00:00.000Z', restoredAt: '2026-09-05T12:00:00.000Z', status: 'completed' }),
     ];
     const m = computeMetrics(breakdowns, '2026-09-01', '2026-09-30', 10, 2);
     expect(m.reported).toBe(1);

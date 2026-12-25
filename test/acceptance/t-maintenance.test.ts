@@ -12,7 +12,7 @@ import type { BreakdownRecord } from '../../src/modules/engine/core/types';
 const mkBd = (overrides: Partial<BreakdownRecord>): BreakdownRecord => ({
   id: 'bd', equipmentId: 'eq1', equipmentCode: 'EQ-1', equipmentName: 'Blower',
   criticality: 'critical', startedAt: '2026-09-10T06:00:00+05:30', restoredAt: null,
-  status: 'open', impact: 'plant_stopped', causeCategory: null, expectedRestoreOn: null, fault: 'Bearing failure',
+  status: 'reported', impact: 'full_shutdown', causeCategory: null, expectedRestoreOn: null, fault: 'Bearing failure',
   ...overrides,
 });
 
@@ -22,7 +22,7 @@ describe('Acceptance — Maintenance monitoring', () => {
     () => {
       const start = '2026-09-10T06:00:00+05:30';
       const restored = '2026-09-10T12:00:00+05:30'; // 6 hours later
-      const bd = mkBd({ startedAt: start, restoredAt: restored, status: 'restored' });
+      const bd = mkBd({ startedAt: start, restoredAt: restored, status: 'completed' });
 
       const metrics = computeMetrics([bd], '2026-09-01', '2026-09-30', 1, 1);
       // Downtime equals the restored − started difference, exactly to the millisecond.
@@ -46,7 +46,7 @@ describe('Acceptance — Maintenance monitoring', () => {
       const bd = mkBd({
         startedAt: '2026-09-10T06:00:00+05:30',
         restoredAt: '2026-09-15T18:00:00+05:30',
-        status: 'restored',
+        status: 'completed',
       });
       // 12-Sep: still open (restored_at > end of day 12-Sep).
       expect(openAsOf(bd, '2026-09-12')).toBe(true);
@@ -67,7 +67,7 @@ describe('Acceptance — Maintenance monitoring', () => {
         id: 'cross',
         startedAt: '2026-08-29T00:00:00+05:30',
         restoredAt: '2026-09-03T00:00:00+05:30',
-        status: 'restored',
+        status: 'completed',
       });
       const sepHours = downtimeHoursInPeriod([cross], '2026-09-01', '2026-09-30');
       // The window end is end-of-day 30-Sep, but the restored time is 03-Sep 00:00 IST so only ~48 h land in Sep.
@@ -75,8 +75,8 @@ describe('Acceptance — Maintenance monitoring', () => {
       expect(sepHours).toBeCloseTo(48, 1);
 
       // Two overlapping breakdowns on the same equipment — the overlap is counted once (MNT-10).
-      const a = mkBd({ id: 'a', startedAt: '2026-09-10T00:00:00+05:30', restoredAt: '2026-09-10T04:00:00+05:30', status: 'restored' });
-      const b = mkBd({ id: 'b', startedAt: '2026-09-10T02:00:00+05:30', restoredAt: '2026-09-10T06:00:00+05:30', status: 'restored' });
+      const a = mkBd({ id: 'a', startedAt: '2026-09-10T00:00:00+05:30', restoredAt: '2026-09-10T04:00:00+05:30', status: 'completed' });
+      const b = mkBd({ id: 'b', startedAt: '2026-09-10T02:00:00+05:30', restoredAt: '2026-09-10T06:00:00+05:30', status: 'completed' });
       // Union of [00:00, 04:00] and [02:00, 06:00] on the same equipment = [00:00, 06:00] = 6 hours (not 8).
       expect(downtimeHoursInPeriod([a, b], '2026-09-10', '2026-09-10')).toBeCloseTo(6, 2);
 
