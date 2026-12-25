@@ -83,11 +83,18 @@ export async function getBill(ctx: Ctx, id: string) {
   });
 }
 
-/** Work done stays inside one month, and neither it nor the submission date can be in the future. */
-function assertBillDates(serviceFrom: string, serviceTo: string, submissionDate: string) {
-  if (serviceTo < serviceFrom) throw badRequest('INVALID_RANGE', 'Service To must not be before Service From');
-  if (serviceTo.slice(0, 7) !== serviceFrom.slice(0, 7))
-    throw badRequest('INVALID_RANGE', 'The work done period must be within one month');
+/** Last day of the one month that starts on `from`: 1 Jan → 31 Jan, 3 Jan → 2 Feb, 31 Jan → 28 Feb. */
+export function oneMonthEnd(from: string): string {
+  const [y, m, d] = from.split('-').map(Number) as [number, number, number];
+  const nextMonthDays = new Date(Date.UTC(y, m + 1, 0)).getUTCDate();
+  const end = d > nextMonthDays ? Date.UTC(y, m, nextMonthDays) : Date.UTC(y, m, d - 1);
+  return new Date(end).toISOString().slice(0, 10);
+}
+
+/** The work done period is exactly one month, and neither it nor the submission date can be in the future. */
+function assertBillDates(serviceFrom: string, serviceTo: string, submissionDate: string, checkPeriod = true) {
+  if (checkPeriod && serviceTo !== oneMonthEnd(serviceFrom))
+    throw badRequest('INVALID_RANGE', 'The work done period must be exactly one month');
   const today = todayIST();
   if (submissionDate > today) throw badRequest('FUTURE_DATE', 'Bill submission date cannot be after today');
   if (serviceTo > today) throw badRequest('FUTURE_DATE', 'Work done period cannot be after today');
@@ -173,7 +180,9 @@ export async function patchBill(ctx: Ctx, id: string, patch: z.infer<typeof omBi
     const dueDate = addDays(submissionDate, patch.dueDays ?? (Number.isFinite(oldTerm) ? oldTerm : DEFAULT_DUE_DAYS));
     const serviceFrom = patch.serviceFrom ?? toDay(before.serviceFrom);
     const serviceTo = patch.serviceTo ?? toDay(before.serviceTo);
-    assertBillDates(serviceFrom, serviceTo, submissionDate);
+    // bills saved before the one-month rule keep their period until it is changed
+    const periodChanged = serviceFrom !== toDay(before.serviceFrom) || serviceTo !== toDay(before.serviceTo);
+    assertBillDates(serviceFrom, serviceTo, submissionDate, periodChanged);
 
     await tx.query(
       `UPDATE app.om_bills SET
