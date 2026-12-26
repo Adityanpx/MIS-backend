@@ -34,6 +34,8 @@ export const maintenanceRouter = Router({ mergeParams: true });
 
 maintenanceRouter.post('/equipment', ...write, h(async (req, res) =>
   created(res, await svc.createEquipment(clientCtx(req), P(req), parseBody(req, m.equipmentBody), requestMeta(req)))));
+maintenanceRouter.post('/equipment/batch', ...write, h(async (req, res) =>
+  created(res, await svc.createEquipmentBatch(clientCtx(req), P(req), parseBody(req, m.equipmentBatchBody), requestMeta(req)))));
 maintenanceRouter.patch('/equipment/:id', ...admin, h(async (req, res) =>
   ok(res, await svc.updateEquipment(clientCtx(req), P(req), parseParams(req, idP).id, parseBody(req, m.equipmentBody), requestMeta(req)))));
 maintenanceRouter.post('/equipment/:id/requests', ...write, plantStaffOnly, h(async (req, res) =>

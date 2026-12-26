@@ -111,14 +111,25 @@ async function saveEquipment(tx: Tx, ctx: Ctx, plant: PlantCtx, id: string, b: m
   await markPdfsStale(tx, ctx.tenantId, plant.id, plant.misStart, 'equipment_changed');
 }
 
+async function insertEquipment(tx: Tx, ctx: Ctx, plant: PlantCtx, b: m.EquipmentInput) {
+  await assertUnique(tx, ctx, plant, b, null);
+  return one<{ id: string }>(tx, `
+    INSERT INTO app.equipment (tenant_id, plant_id, code, name, category, tag, serial_no, area, criticality, created_by)
+    VALUES ($1,$2,'EQ-' || upper(substr(replace(gen_random_uuid()::text, '-', ''), 1, 12)),$3,$3,$4,$5,$6,$7,$8)
+    RETURNING id`,
+    [ctx.tenantId, plant.id, b.type, b.tag, b.serial, b.area, b.criticality, ctx.userId]);
+}
+
 export async function createEquipment(ctx: Ctx, plant: PlantCtx, b: m.EquipmentInput, meta: RequestMeta) {
-  return write(ctx, plant, meta, 'equipment.create', 'equipment', b, async (tx) => {
-    await assertUnique(tx, ctx, plant, b, null);
-    return one<{ id: string }>(tx, `
-      INSERT INTO app.equipment (tenant_id, plant_id, code, name, category, tag, serial_no, area, criticality, created_by)
-      VALUES ($1,$2,'EQ-' || upper(substr(replace(gen_random_uuid()::text, '-', ''), 1, 12)),$3,$3,$4,$5,$6,$7,$8)
-      RETURNING id`,
-      [ctx.tenantId, plant.id, b.type, b.tag, b.serial, b.area, b.criticality, ctx.userId]);
+  return write(ctx, plant, meta, 'equipment.create', 'equipment', b, (tx) => insertEquipment(tx, ctx, plant, b));
+}
+
+/** All units or none: a duplicate tag or serial anywhere in the list saves nothing. */
+export async function createEquipmentBatch(ctx: Ctx, plant: PlantCtx, b: m.EquipmentBatchInput, meta: RequestMeta) {
+  return write(ctx, plant, meta, 'equipment.batch_create', 'equipment', b, async (tx) => {
+    let id = '';
+    for (const unit of b.units) id = (await insertEquipment(tx, ctx, plant, { type: b.type, ...unit })).id;
+    return { id };
   });
 }
 
@@ -234,6 +245,12 @@ export async function updateBreakdown(ctx: Ctx, plant: PlantCtx, id: string, b: 
         updated_at = now(), updated_by = $4 WHERE tenant_id = $1 AND plant_id = $2 AND id = $3`,
       [ctx.tenantId, plant.id, id, ctx.userId, ...breakdownValues(b)]);
     await addTrail(tx, ctx, id, before.status === b.status ? 'corrected' : 'status', b.status);
+    // Closing the incident completes whatever follow-up is still open on it.
+    if (CLOSED.includes(b.status)) {
+      await exec(tx, `UPDATE app.breakdown_actions SET status = 'completed', completed_on = $4, updated_at = now(), updated_by = $5
+          WHERE tenant_id = $1 AND plant_id = $2 AND breakdown_id = $3 AND status NOT IN ('completed', 'cancelled')`,
+        [ctx.tenantId, plant.id, id, todayIST(), ctx.userId]);
+    }
     const startedOn = b.startedAt.slice(0, 10);
     await markPdfsStale(tx, ctx.tenantId, plant.id, before.started_on < startedOn ? before.started_on : startedOn, 'breakdown_changed');
     return { id };
@@ -244,11 +261,20 @@ export async function updateBreakdown(ctx: Ctx, plant: PlantCtx, id: string, b: 
 
 const completedOn = (b: m.ActionInput) => (b.status === 'completed' ? (b.completedOn ?? todayIST()) : (b.completedOn ?? null));
 
+/** A closed incident takes no open follow-up. The row lock keeps it from closing underneath the write. */
+async function assertIncidentOpen(tx: Tx, ctx: Ctx, plant: PlantCtx, breakdownId: string, b: m.ActionInput) {
+  const found = await maybeOne<{ status: string }>(tx,
+    'SELECT status FROM app.breakdowns WHERE tenant_id = $1 AND plant_id = $2 AND id = $3 FOR UPDATE',
+    [ctx.tenantId, plant.id, breakdownId]);
+  if (!found) throw notFound('Breakdown');
+  if (CLOSED.includes(found.status) && b.status !== 'completed' && b.status !== 'cancelled') {
+    throw conflict('INCIDENT_CLOSED', 'Reopen the incident before adding or reopening follow-up actions.');
+  }
+}
+
 export async function createAction(ctx: Ctx, plant: PlantCtx, breakdownId: string, b: m.ActionInput, meta: RequestMeta) {
   return write(ctx, plant, meta, 'breakdown_action.create', 'breakdown_action', b, async (tx) => {
-    const found = await maybeOne(tx, 'SELECT 1 FROM app.breakdowns WHERE tenant_id = $1 AND plant_id = $2 AND id = $3',
-      [ctx.tenantId, plant.id, breakdownId]);
-    if (!found) throw notFound('Breakdown');
+    await assertIncidentOpen(tx, ctx, plant, breakdownId, b);
     const number = await nextNumber(tx, ctx, 'breakdown_actions');
     return one<{ id: string }>(tx, `
       INSERT INTO app.breakdown_actions (tenant_id, plant_id, breakdown_id, number, description, owner, due_date, status,
@@ -260,9 +286,11 @@ export async function createAction(ctx: Ctx, plant: PlantCtx, breakdownId: strin
 
 export async function updateAction(ctx: Ctx, plant: PlantCtx, id: string, b: m.ActionInput, meta: RequestMeta) {
   return write(ctx, plant, meta, 'breakdown_action.update', 'breakdown_action', b, async (tx) => {
-    const found = await maybeOne(tx, 'SELECT 1 FROM app.breakdown_actions WHERE tenant_id = $1 AND plant_id = $2 AND id = $3',
+    const found = await maybeOne<{ breakdown_id: string }>(tx,
+      'SELECT breakdown_id FROM app.breakdown_actions WHERE tenant_id = $1 AND plant_id = $2 AND id = $3',
       [ctx.tenantId, plant.id, id]);
     if (!found) throw notFound('Action');
+    await assertIncidentOpen(tx, ctx, plant, found.breakdown_id, b);
     await exec(tx, `UPDATE app.breakdown_actions SET description = $4, owner = $5, due_date = $6, status = $7,
         action_type = $8, completed_on = $9, updated_at = now(), updated_by = $10
        WHERE tenant_id = $1 AND plant_id = $2 AND id = $3`,

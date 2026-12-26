@@ -19,6 +19,12 @@ export const equipmentBody = z.object({
   criticality: z.enum(CRITICALITIES),
 }).strict();
 
+/** Several units of one equipment name, registered together. */
+export const equipmentBatchBody = z.object({
+  type: text(80),
+  units: z.array(equipmentBody.omit({ type: true })).min(1).max(50),
+}).strict();
+
 export const equipmentRequestBody = equipmentBody.extend({ requester: text(120), reason: text(500) }).strict();
 export const equipmentDecisionBody = z.object({ decision: z.enum(['approved', 'rejected']), admin: text(120) }).strict();
 
@@ -74,6 +80,7 @@ export const pmUpdateBody = z.object({
 }).strict();
 
 export type EquipmentInput = z.infer<typeof equipmentBody>;
+export type EquipmentBatchInput = z.infer<typeof equipmentBatchBody>;
 export type BreakdownInput = z.infer<typeof breakdownBody>;
 export type ActionInput = z.infer<typeof actionBody>;
 export type PmEquipmentInput = z.infer<typeof pmEquipmentBody>;
